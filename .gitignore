@@ -1,0 +1,34 @@
+# Build outputs & bundled runtime binaries
+build/
+bin/
+*.exe
+*.dll
+*.lib
+*.a
+*.o
+*.obj
+*.pdb
+*.ilk
+
+# CMake / Ninja generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+Testing/
+
+# Analysis session caches & temporary outputs
+*.aafpa
+*-Analysis/
+output_*/
+
+# Editor & OS metadata
+.vscode/
+.vs/
+.idea/
+*.user
+.DS_Store
+Thumbs.db

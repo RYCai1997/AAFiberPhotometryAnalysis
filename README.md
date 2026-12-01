@@ -1,0 +1,209 @@
+# AAFiberPhotometryAnalysis
+
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
+[![Qt6](https://img.shields.io/badge/Qt-6-41CD52.svg)](CMakeLists.txt)
+
+> **中英双语文档 / Bilingual Documentation**: [中文说明](#中文说明) | [English Documentation](#english-documentation)
+
+---
+
+## 中文说明
+
+**AAFiberPhotometryAnalysis v1.0** 是一款基于 **C++20 / Qt6** 开发的原生桌面端光纤记录（Fiber Photometry）分析软件，覆盖从**单记录预处理（Single Recording Analysis）**到**多动物/多通道批量事件对齐与出版级作图（Fiber Trace Batch）**的完整工作流。本软件以 **GNU GPL v3.0** 协议开源。
+
+### 1. 核心特性
+- **原生直接读取，不修改原始数据**：自动识别 RWD（CSV）与 Inper（SQLite `data.db`）格式，所有分析缓存与导出文件均隔离保存在 `<原始文件夹>/<原始文件夹名>-Analysis/` 内。
+- **二进制会话缓存（`.aafpa`）**：自动保存并恢复 Marker 编辑、光漂白拟合参数与曲线缓存，二次打开秒级加载。
+- **严谨的三步预处理工作流**：`Offset / F0 & 光漂白矫正` → `有效区间裁切与时间归零` → `运动伪影矫正（Regression / Ratio）`。
+- **多通道 & 分波长批量分析**：支持按动物、通道（`CH1`/`CH2`）、事件名（自动识别）和荧光波长（`MotionCorrected` / `470` / `410` / `560`）灵活筛选与分组统计。
+- **出版级固定比例作图**：白底纯黑轴、默认 `30 pt` 字体、支持自定义比例、线宽、轴线/刻度/标题间距、事件标记（虚线位于数据上方 / Shadow 位于数据下方），先预览后保存，同步输出矢量 `plot.svg` 与高分 `plot.png`。
+
+---
+
+### 2. 完整工作流与工作方式
+
+#### 阶段一：单记录分析（Single Recording Analysis）
+
+1. **`1. Data Input`（数据导入）**
+   - 选择包含单只动物原始记录数据的文件夹，程序自动识别数据来源：
+     - 若 `<文件夹>/<文件夹名>-Analysis/AAFiberPhotometry_session.aafpa` 已存在，自动恢复上一次的参数、Marker 编辑及拟合缓存；
+     - 否则自动读取 **RWD CSV** 或 **Inper SQLite (`data.db`)**。
+   - 预览区支持鼠标滚轮缩放与拖拽查看全记录信号。
+
+2. **`2. Marker Check`（事件标记核对与编辑）**
+   - 自动读取 RWD `Events.csv` 或 Inper 数据库中的 TTL Marker（含持续时间 `duration`）。
+   - 支持多种添加/编辑方式：
+     - 手动输入时间与 duration 添加单个 Marker，或按 `Shift + 左键点击` 在曲线上点选添加；
+     - 批量生成等间隔 Marker 序列（指定起始时间、间隔、duration 与个数）或从 CSV 批量导入；
+     - 在表格或图上单选/多选（`点击`、`Ctrl+点击`、`Alt+框选`）后**右键**批量修改名称、duration、时间偏移或删除；
+     - 内置 **`InjectionFinder`** 工具：直接对内存中的 RWD/Inper 信号自动检测注射伪影窗口并一键转为 Marker。
+
+3. **`3. Single Trace Analysis`（单条曲线分析与导出）**
+   - **Tab 1 — `1. Fit`（严格按 3 步顺序执行）**：
+     1. **Channel, Offset, F0 & Bleaching Correction**：选择通道（如 `CH1`、`CH2`），点击 `Auto-Search Offset & F0` 全局搜索最低稳定暗底值 `Offset` 及下降前稳定平台 `F0`（图上实时显示水平参考线），配置拟合模型（`Double Exponential` / `Single Exponential` / `Linear` / `Penalized airPLS` / `None`）后点击 **`Apply Bleaching Correction`**，右侧刷新漂白矫正后的 470/410 曲线。
+     2. **Valid Data Range**：设定有效分析时间段并点击 **`Apply Valid Range (Crop & Zero Time)`**，裁切后时间轴自动从 `0` 开始重新计时（例如 `41–61 min` 重映射为 `0–20 min`）。
+     3. **Motion Correction**：选择分析信号（如 `470 nm`）、参考信号（如 `410 nm`）及矫正方式（**`Regression`** 鲁棒 Soft-L1 回归拟合 或 **`Ratio`** 比值法），点击 **`Apply Motion Correction`** 生成 `MotionCorrected` 信号。
+     - 顶部提供 **`Reset Trace to Raw`** 回退键，随时将当前通道重置回原始未处理状态重新分析。
+   - **Tab 2 — `2. Trace`**：查看原始/拟合/矫正曲线，配置平滑、降采样及全记录 `dF/F0`、`Z-score` 基线。
+   - **Tab 3 — `3. Events`**：默认同时选中 `MotionCorrected` 与各原始波长（`470` / `410` 等），按选定 Marker 对齐计算每个 Trial 的 `dF/F0` 与 `Z-score`；伪彩热图支持切换色阶（`Blue-Green-Yellow`、`Jet`、`RdBu_r`、`Parula`、`Plasma`）、手动色标范围（Min/Max）及与曲线联动的时间轴缩放。
+   - **Tab 4 — `4. Export`**：
+     - 输出目录名自动固定为 `output_<动物编号>_<通道>_<荧光波长>`（位于 `<动物目录>/<动物目录>-Analysis/` 下）；
+     - 默认勾选 Batch 分析所需的 **Event dF/F0 CSV** 与 **Event Z-score CSV**（取消勾选时弹窗提示），其他全记录/图件均为可选并自动记忆上次选择；
+     - 每次导出均自动写入 **`analysis_params.json`**（记录动物编号、通道、荧光波长、事件名与事件时长、Offset/F0 等参数），导出完成后弹出 `Export Successful` 确认对话框。
+
+---
+
+#### 阶段二：批量事件统计与出版级作图（`4. Fiber Trace Batch`）
+
+1. **双栏选文件**：右侧浏览实验目录，选中实验组文件夹、单只动物文件夹或通道文件夹后点击 `<- Add` / `<- Scan Folder` 加入左侧队列（自动展开多通道目录，自动忽略全记录 Trace 文件，仅读取 Event Trial 数据）。
+2. **自动识别与筛选**：
+   - 自动从 `analysis_params.json`、目录名与 CSV 文件名识别可用通道（`Channel (Auto)`）和事件名（`Event (Auto)`）；
+   - 可在 `Z-score (Event Trials)` 与 `dF/F0 (%) (Event Trials)` 之间随时无缝切换；
+   - 可按 `Trace / Wavelength` 选择 `Auto (MotionCorrected first)`、`MotionCorrected`、`470 nm`、`410 nm` 或 `560 nm`。
+3. **预览与样式微调（不自动写盘）**：
+   - 点击 **`Preview Batch Plot`** 在内存中计算均值/SD/SEM/AUC 并刷新右侧固定比例白底预览图与 `Metrics` 表；
+   - 右侧预览区固定画布比例不随窗口拉伸，按住 **`Ctrl + 滚轮`** 可缩放视图（右上角实时显示 `Zoom: XX%`），取消了普通滚轮移轴与图内数据缩放；
+   - 可自定义图像比例（`4:3` / `1:1` / `16:9` / `3:2` / 自定义 `W x H`）、单动物与平均线宽、坐标轴线宽、Tick 长度、Tick 数字与轴距离、轴标题与轴距离、各文本元素独立字体与字号（默认 `30 pt`）、以及事件标记（**虚线**位于数据曲线上方，可调线宽/虚线长/间隔/颜色；**Shadow** 位于数据曲线下方，可调事件时长/透明度/颜色）。
+4. **手动保存（`Save Batch`）**：
+   - 预览确认无误后点击 **`Save Batch`**，程序在选定 `Output Folder` 下自动新建命名规范的子文件夹并输出 **`plot.svg`**、**`plot.png`**（2× 高分辨率白底图）、**`metrics.csv`**、**`aligned_summary.csv`** 与 **`analysis_parameters.txt`**。
+
+---
+
+### 3. 输入格式与文件夹命名规范
+
+#### 3.1 原始数据格式要求
+| 数据系统 | 必需文件 | 关键列 / 表结构要求 |
+| :--- | :--- | :--- |
+| **RWD** | `Fluorescence.csv`（必需）<br>`Events.csv`（可选） | 第 1 行为元数据行，第 2 行为表头；包含 `TimeStamp` 及 `CH<n>-410` / `CH<n>-470` / `CH<n>-560` 列（支持 UTF-8 / GB18030）。 |
+| **Inper** | `data.db`（SQLite3） | 原生双 Schema 直接内存读取，自动提取多通道 410/470/560 荧光序列及 `Input` TTL 脉冲时间戳与持续时长。 |
+
+#### 3.2 推荐目录层级与自动命名规则
+```text
+<ExperimentGroup>/                           # 例如: D:/AgentStudy/Footshock/BLA/A_Dagla-cKO/
+├── <SessionFolder>/                         # 例如: 20241020_DaglaKO_0.5mA_footshock/
+│   ├── <AnimalID>/                          # 例如: C56/（目录名即作为动物编号 AnimalID）
+│   │   ├── data.db  (或 Fluorescence.csv)   # 原始数据（程序绝不修改）
+│   │   └── <AnimalID>-Analysis/             # 自动创建的单记录分析目录，例如: C56-Analysis/
+│   │       ├── AAFiberPhotometry_session.aafpa        # 自动保存的二进制会话与拟合缓存
+│   │       ├── output_<AnimalID>_<Channel>_<WL>/      # 固定命名，例如: output_C56_CH1_470/
+│   │       │   ├── analysis_params.json               # 自动导出的分析参数与元数据文件
+│   │       │   ├── event_trials_<Event>_dFF0.csv      # Batch 输入：dF/F0 各 Trial 数据
+│   │       │   ├── event_trials_<Event>_zscore.csv    # Batch 输入：Z-score 各 Trial 数据
+│   │       │   └── (可选导出图件 PNG / SVG / CSV)
+│   │       └── output_<AnimalID>_<Channel2>_<WL>/     # 多通道独立存放，例如: output_C56_CH2_470/
+│   └── ...
+└── <Parent>_<Metric>_<Event>_<Channel>_<Wavelength>/  # Save Batch 自动新建的输出子文件夹
+    │   # 例如: A_Dagla-cKO_dFF0_shock_CH2_MotionCorrected_470nm/
+    ├── plot.svg                             # 矢量出版图（白底纯黑轴）
+    ├── plot.png                             # 高分辨率 2× 位图（白底纯黑轴）
+    ├── metrics.csv                          # 各动物/通道的 Trial 数、AUC、窗口均值
+    ├── aligned_summary.csv                  # 群体时间轴与 Mean / SD / SEM / N
+    └── analysis_parameters.txt              # 本次 Batch 统计参数记录
+```
+
+> **Event Trial CSV 列格式要求**：首列为 `Time_s`（相对事件零点的秒数），数据列带信号前缀 `MotionCorrected_`、`470_`、`410_`、`560_`（如 `MotionCorrected_dF/F0_trial01`、`470_Z-score_trial01`；同时向下兼容无前缀历史文件 `dF/F0_trial01` / `Z-score_trial01`）。
+
+---
+
+### 4. 从源码编译（Windows / MSYS2 UCRT64）
+需要工具链：`C++20` 编译器（GCC/MinGW64）、`CMake >= 3.22`、`Ninja`、`Qt6 (Core, Gui, Widgets, Svg, Concurrent)`、`Eigen3`、`nlohmann_json`、`SQLite3`。
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 8
+# 运行 76 项核心单元测试（离屏模式）
+$env:QT_QPA_PLATFORM = "offscreen"
+.\build\test_aafpa_core.exe
+```
+
+---
+
+## English Documentation
+
+**AAFiberPhotometryAnalysis v1.0** is a native **C++20 / Qt6** desktop workstation for fiber photometry preprocessing (**Single Recording Analysis**) and multi-animal / multi-channel event-aligned batch visualization (**Fiber Trace Batch**). Released under the **GNU General Public License v3.0 (GPL-3.0)**.
+
+### 1. Key Features
+- **Non-Destructive Native Loading**: Directly reads **RWD CSV** (`Fluorescence.csv` + `Events.csv`) and **Inper SQLite** (`data.db`) without ever altering raw recording files. All caches and exported outputs are stored under `<RecordingFolder>/<RecordingFolder>-Analysis/`.
+- **Binary Session Cache (`.aafpa`)**: Automatically persists marker edits, processing parameters, and bleaching fit curves for instant reload.
+- **Structured 3-Step Single-Trace Pretreatment**: `1. Channel, Offset, F0 & Bleaching Correction` → `2. Valid Data Range (Crop & Zero Time)` → `3. Motion Correction (Regression / Ratio)`, with one-click `Reset Trace to Raw`.
+- **Multi-Channel & Multi-Wavelength Batch Analysis**: Automatically discovers `<AnimalID>/<AnimalID>-Analysis/<ChannelFolder>/event_trials_*.csv`, auto-detects channel and event names, switches cleanly between `Z-score` and `dF/F0 (%)`, and selects `MotionCorrected`, `470 nm`, `410 nm`, or `560 nm`.
+- **Publication-Ready Plotting**: Always renders white-background figures with pure black (`#000000`) axes and ticks (even in Dark Mode), `30 pt` default typography, customizable aspect ratio, individual/mean trace widths, axis/tick/label spacing, and layered event markers (**Dashed Line** above traces or **Shadow** below traces). Fixed-ratio preview with `Ctrl + Wheel` zoom and explicit `Preview Batch Plot` → `Save Batch` workflow exporting both `plot.svg` and high-DPI `plot.png`.
+
+---
+
+### 2. End-to-End Workflow
+
+#### Part A: Single Recording Analysis
+1. **`1. Data Input`**
+   - Open any animal recording folder. If `<Folder>/<Folder>-Analysis/AAFiberPhotometry_session.aafpa` exists, previous parameters, markers, and cached fits are restored automatically; otherwise raw RWD CSV or Inper `data.db` is loaded directly into memory.
+   - Mouse wheel zooms the raw trace preview.
+2. **`2. Marker Check`**
+   - Loads markers (including TTL pulse durations) from RWD `Events.csv` or Inper `data.db`.
+   - Add single markers manually or via `Shift + Click` on the plot, generate regular marker trains (interval, duration, count), import CSVs, or multi-select markers (`Click`, `Ctrl+Click`, `Alt+Drag`) and **Right-Click** to batch edit Name, Duration, Time/Shift, or Delete.
+   - Built-in **InjectionFinder** detects injection artifacts directly on in-memory RWD or Inper signals.
+3. **`3. Single Trace Analysis`**
+   - **`1. Fit` (3-Step Pipeline)**:
+     1. **Offset, F0 & Bleaching Correction**: Choose channel (`CH1`, `CH2`, ...), click **`Auto-Search Offset & F0`** to locate the lowest stable dark floor (`Offset`) and pre-drop stable plateau (`F0`) with visual guide lines, select a bleaching model (`Double Exponential`, `Single Exponential`, `Linear`, `Penalized airPLS`, `None`), and click **`Apply Bleaching Correction`**.
+     2. **Valid Data Range**: Crop the valid time interval and click **`Apply Valid Range (Crop & Zero Time)`** so time restarts cleanly at `0`.
+     3. **Motion Correction**: Select Analysis & Reference wavelengths and mode (**`Regression`** soft-L1 fit or **`Ratio`**), then click **`Apply Motion Correction`** to compute `MotionCorrected`.
+   - **`2. Trace`**: Inspect raw/fitted/corrected traces, apply display smoothing/downsampling, and compute full-trace `dF/F0` & `Z-score`.
+   - **`3. Events`**: Aligns `MotionCorrected` together with `470`/`410`/`560` channels by default. Includes selectable heatmap LUTs (`Blue-Green-Yellow`, `Jet`, `RdBu_r`, `Parula`, `Plasma`), custom color-scale Min/Max, and synchronized X-axis zooming across curves and heatmaps.
+   - **`4. Export`**:
+     - Fixed output subfolder name: `output_<AnimalID>_<Channel>_<Wavelength>` inside `<Folder>-Analysis/`.
+     - Defaults to the two Batch input CSVs (`Event dF/F0 CSV` and `Event Z-score CSV`); remembers user checkbox preferences and warns if Batch inputs are unchecked.
+     - Always writes **`analysis_params.json`** (animal ID, channel, wavelength, events, event durations, offsets, F0, valid range, correction mode) and displays an **`Export Successful`** confirmation dialog.
+
+#### Part B: Batch Analysis (`4. Fiber Trace Batch`)
+1. **Dual-Pane Picker**: Browse folders on the right and transfer selected cohort, animal, or channel folders to the left queue via `<- Add` / `<- Scan Folder`. Multi-channel folders expand automatically; full-trace CSVs are ignored.
+2. **Auto-Detection & Filtering**: `Channel (Auto)` and `Event (Auto)` populate automatically from `analysis_params.json`, folder names, and `event_trials_<Event>_*.csv` filenames. Switch freely between `Z-score` and `dF/F0 (%)` and between `MotionCorrected`, `470 nm`, `410 nm`, and `560 nm`.
+3. **Fixed-Ratio Preview (`Preview Batch Plot`)**:
+   - Computes aligned traces, group Mean/SD/SEM, and AUC in memory without writing to disk.
+   - The right preview displays a fixed-aspect-ratio white figure canvas (does not stretch on window resize). Hold **`Ctrl + Mouse Wheel`** to zoom the preview (`20%–400%`, displayed as a top-right `Zoom: XX%` badge). Data pan/zoom via mouse wheel/drag is disabled.
+   - Customize aspect ratio, single/averaged trace widths, axis width, tick length, tick-to-axis distance, title-to-axis distance, independent fonts & point sizes (all default to `30 pt`), and event marker style (**Dashed Line** above traces with customizable width/dash/gap/color, or **Shadow** below traces with customizable duration/opacity/color).
+4. **Explicit Export (`Save Batch`)**:
+   - Creates a new subfolder inside your chosen `Output Folder` named `<ParentFolder>_<Metric>_<Event>_<Channel>_<Wavelength>` and writes `plot.svg`, `plot.png` (2× high-DPI white background), `metrics.csv`, `aligned_summary.csv`, and `analysis_parameters.txt`.
+
+---
+
+### 3. Input Format & Folder Naming Conventions
+
+#### Raw Recording Formats
+- **RWD**: `Fluorescence.csv` (line 1 metadata, line 2 header with `TimeStamp` and `CH<n>-410` / `CH<n>-470` / `CH<n>-560`, UTF-8 or GB18030) + optional `Events.csv`.
+- **Inper**: `data.db` (SQLite3 database; native dual-schema in-memory reader extracting multi-channel fluorescence traces and TTL `Input` timestamps + durations).
+
+#### Folder Hierarchy & Naming Rules
+- **Animal recording directory**: `<AnimalID>/` (the directory name is used as `AnimalID`, e.g. `C56`).
+- **Single-recording analysis root**: `<AnimalID>/<AnimalID>-Analysis/` (contains `AAFiberPhotometry_session.aafpa`).
+- **Fixed Pretreatment export folder**: `<AnimalID>/<AnimalID>-Analysis/output_<AnimalID>_<Channel>_<Wavelength>/` (e.g. `output_C56_CH1_470/`), containing:
+  - `analysis_params.json`
+  - `event_trials_<Event>_dFF0.csv` (columns: `Time_s`, `MotionCorrected_dF/F0_trial01`, `470_dF/F0_trial01`, `410_dF/F0_trial01`, ...)
+  - `event_trials_<Event>_zscore.csv` (columns: `Time_s`, `MotionCorrected_Z-score_trial01`, `470_Z-score_trial01`, `410_Z-score_trial01`, ...)
+- **Batch export subfolder**: `<SelectedOutputDir>/<ParentFolder>_<Metric>_<Event>_<Channel>_<Wavelength>/` (e.g. `A_Dagla-cKO_dFF0_shock_CH2_MotionCorrected_470nm/`), containing `plot.svg`, `plot.png`, `metrics.csv`, `aligned_summary.csv`, and `analysis_parameters.txt`.
+
+---
+
+### 4. Build from Source & CLI
+
+#### Build (CMake + Ninja + Qt6)
+Dependencies: C++20 compiler, `CMake >= 3.22`, `Qt6 (Core, Gui, Widgets, Svg, Concurrent)`, `Eigen3`, `nlohmann_json`, `SQLite3`.
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 8
+$env:QT_QPA_PLATFORM = "offscreen"
+.\build\test_aafpa_core.exe
+```
+
+#### CLI Commands
+```powershell
+bin\AAFiberPhotometryAnalysis.exe --version
+bin\AAFiberPhotometryAnalysis.exe inper <data.db_or_dir> [-o out_dir] [--batch] [--overwrite]
+bin\AAFiberPhotometryAnalysis.exe injection <Fluorescence.csv> [-e Events.csv] [-o out_dir]
+```
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for full details.

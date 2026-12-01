@@ -1,0 +1,530 @@
+#include "core/csv_io.hpp"
+#include "core/fiber_batch.hpp"
+#include "core/fiber_pretreatment.hpp"
+#include "core/inper_db.hpp"
+#include "core/inper_transfer.hpp"
+#include "core/injection_finder.hpp"
+#include "core/math_utils.hpp"
+#include "plotting/figure_exporter.hpp"
+
+#include <QApplication>
+#include <sqlite3.h>
+
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void expect(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failed;
+    } else {
+        ++g_passed;
+    }
+}
+
+std::string b64_encode(const uint8_t* data, size_t len) {
+    static const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 63]);
+        out.push_back(kTbl[(v >> 12) & 63]);
+        out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < len) ? kTbl[v & 63] : '=');
+    }
+    return out;
+}
+
+void create_synthetic_rwd_folder(const fs::path& dir) {
+    fs::create_directories(dir);
+    std::ofstream f(dir / "Fluorescence.csv", std::ios::binary);
+    f << "{\"Light\":{\"Led410Enable\":true,\"Led470Enable\":true},\"FPS\":10}\n";
+    f << "TimeStamp,Events,CH1-410,CH1-470\n";
+    const int N = 1800; // 180 s = 3 min at 10 Hz
+    for (int i = 0; i < N; ++i) {
+        double t_s = i * 0.1;
+        double t_ms = t_s * 1000.0;
+        double motion = 1.5 * std::sin(2.0 * 3.1415926535 * t_s / 15.0);
+        // Strong high-frequency injection handling artifact around t=90..94 s
+        double art = (t_s >= 90.0 && t_s <= 94.0) ? (22.0 * std::sin(2.0 * 3.1415926535 * 3.5 * (t_s - 90.0))) : 0.0;
+        double bleach410 = 100.0 + 18.0 * std::exp(-t_s / 80.0);
+        double bleach470 = 200.0 + 35.0 * std::exp(-t_s / 70.0);
+        // True neural transient at t = 120 s
+        double neural = (t_s >= 120.0 && t_s <= 132.0) ? (18.0 * std::exp(-(t_s - 120.0) / 4.0)) : 0.0;
+        double y410 = bleach410 + motion + art;
+        double y470 = bleach470 + 1.4 * motion + 1.4 * art + neural;
+
+        std::string ev;
+        if (i == 1200) ev = "Stim;Input1*2*0;";
+        f << t_ms << "," << ev << "," << y410 << "," << y470 << "\n";
+    }
+    f.close();
+
+    std::ofstream ef(dir / "Events.csv", std::ios::binary);
+    ef << "TimeStamp,Name,State\n";
+    ef << "120000,Stim,0\n";
+    ef << "125000,Stim,1\n";
+    ef.close();
+}
+
+void create_synthetic_inper_db(const fs::path& dir) {
+    fs::create_directories(dir);
+    fs::path db_path = dir / "data.db";
+    if (fs::exists(db_path)) fs::remove(db_path);
+
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path.string().c_str(), &db) != SQLITE_OK) {
+        throw std::runtime_error("Cannot create synthetic sqlite db");
+    }
+    auto exec_sql = [&](const char* sql) {
+        char* err = nullptr;
+        if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+            std::string m = err ? err : "sqlite error";
+            sqlite3_free(err);
+            sqlite3_close(db);
+            throw std::runtime_error(m);
+        }
+    };
+    exec_sql("CREATE TABLE AllChannelRecord0 (Id INTEGER PRIMARY KEY, Type INTEGER, CameraTime INTEGER, Value TEXT, CreateTime TEXT);");
+    exec_sql("CREATE TABLE Input0 (Id INTEGER PRIMARY KEY, ChannelId INTEGER, Value REAL, CameraTime INTEGER);");
+    exec_sql("CREATE TABLE Marker (Id INTEGER PRIMARY KEY, Name TEXT, CameraTime INTEGER);");
+
+    // Insert 1200 frames (600 pairs of Type 0=410nm and Type 1=470nm = 60 s at 10 Hz)
+    exec_sql("BEGIN;");
+    sqlite3_stmt* stmt = nullptr;
+    sqlite3_prepare_v2(db, "INSERT INTO AllChannelRecord0 (Type, CameraTime, Value, CreateTime) VALUES (?, ?, ?, ?);", -1, &stmt, nullptr);
+    int64_t t0_ns = 1'000'000'000LL;
+    for (int i = 0; i < 600; ++i) {
+        double t_s = i * 0.1;
+        for (int typ = 0; typ <= 1; ++typ) {
+            int64_t t_ns = t0_ns + static_cast<int64_t>((t_s + (typ == 1 ? 0.02 : 0.0)) * 1e9);
+            double val = (typ == 0 ? 100.0 : 210.0) + 10.0 * std::exp(-t_s / 40.0);
+            std::string b64 = "0," + b64_encode(reinterpret_cast<const uint8_t*>(&val), sizeof(double));
+            sqlite3_reset(stmt);
+            sqlite3_bind_int(stmt, 1, typ);
+            sqlite3_bind_int64(stmt, 2, t_ns);
+            sqlite3_bind_text(stmt, 3, b64.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 4, "2026-01-01 00:00:00", -1, SQLITE_STATIC);
+            sqlite3_step(stmt);
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    // Insert a 5.0 s TTL pulse on Input0 from t=20 s to t=25 s
+    sqlite3_prepare_v2(db, "INSERT INTO Input0 (ChannelId, Value, CameraTime) VALUES (?, ?, ?);", -1, &stmt, nullptr);
+    auto add_in = [&](double t_s, double level) {
+        sqlite3_reset(stmt);
+        sqlite3_bind_int(stmt, 1, 0);
+        sqlite3_bind_double(stmt, 2, level);
+        sqlite3_bind_int64(stmt, 3, t0_ns + static_cast<int64_t>(t_s * 1e9));
+        sqlite3_step(stmt);
+    };
+    add_in(0.0, 0.0);
+    add_in(20.0, 1.0);
+    add_in(25.0, 0.0);
+    add_in(30.0, 0.0);
+    sqlite3_finalize(stmt);
+
+    exec_sql("COMMIT;");
+    sqlite3_close(db);
+}
+
+void test_rwd_pipeline_and_binary_cache(const fs::path& tmp) {
+    fs::path rwd_dir = tmp / "rwd_rec";
+    create_synthetic_rwd_folder(rwd_dir);
+
+    auto st1 = aaplot::load_recording_session_auto(rwd_dir);
+    expect(!st1.loaded_from_binary_cache, "Initial load reads raw RWD CSV");
+    expect(st1.recording.source_type == "RWD CSV", "Source type is RWD CSV");
+    expect(st1.recording.time_s.size() == 1800, "RWD loaded 1800 samples");
+    expect(!st1.working_markers.empty(), "RWD parsed markers");
+
+    // Add a marker with explicit duration_s
+    aaplot::RwdMarker m;
+    m.id = "m_manual_1";
+    m.time_min = 2.0;
+    m.duration_s = 12.0;
+    m.name = "ManualTone";
+    m.source = "manual";
+    st1.working_markers.push_back(m);
+
+    // Auto-search Offset & F0 on a realistic trace with a sharp laser-off drop at the end!
+    {
+        std::vector<double> dt_min(600), dy(600);
+        for (int i = 0; i < 600; ++i) {
+            dt_min[i] = i / 600.0;
+            if (i < 500) dy[i] = 200.0 + 30.0 * std::exp(-i / 150.0); // decays to ~201 stable plateau before drop
+            else dy[i] = 15.0; // sharp drop to dark offset = 15
+        }
+        auto est = aaplot::auto_estimate_offset_and_f0(dt_min, dy, 10.0);
+        expect(est.found_sharp_drop, "Auto Offset+F0 detected sharp drop before dark floor");
+        expect(std::abs(est.offset - 15.0) < 1.0, "Auto Offset accurately found dark floor (~15)");
+        expect(est.f0 > 195.0 && est.f0 < 215.0, "Auto F0 accurately found pre-drop stable plateau (~201)");
+    }
+
+    // Also test on loaded RWD recording
+    double low_off = aaplot::find_lowest_stable_fluorescence(st1.recording.columns.at("CH1-470"), st1.recording.sample_rate_hz);
+    expect(std::isfinite(low_off) && low_off > 180.0 && low_off < 230.0, "Global lowest stable offset search returns valid floor");
+
+    // Run pretreatment with valid range starting at 0.5 min -> verify re-zeroed relative_time_min starts at 0!
+    aaplot::RwdProcessingConfig cfg;
+    cfg.source_channel = "CH1";
+    cfg.range_start_min = 0.5;
+    cfg.range_end_min = 3.0;
+    cfg.analysis_wavelength = "470";
+    cfg.reference_wavelength = "410";
+    cfg.combine_mode = "Regression";
+    cfg.bleaching_form = "additive";
+    cfg.offsets["410"] = 0.0;
+    cfg.offsets["470"] = 0.0;
+    cfg.fitting_baselines["410"] = 100.0;
+    cfg.fitting_baselines["470"] = 200.0;
+    cfg.fit_models["410"] = "single_exponential";
+    cfg.fit_models["470"] = "single_exponential";
+    cfg.baseline_modes["410"] = "fit_constant";
+    cfg.baseline_modes["470"] = "fit_constant";
+
+    aaplot::RwdFitCache cache;
+    auto proc_reg = aaplot::process_rwd_data(st1.recording, cfg, st1.working_markers, &cache);
+    expect(proc_reg.regression_fit.active, "Regression fit active");
+    expect(std::abs(proc_reg.relative_time_min.front()) < 1e-6 && std::abs(proc_reg.relative_time_min.back() - 2.5) < 0.05,
+           "Valid range [0.5, 3.0] min re-zeroed to [0, 2.5] min");
+    expect(proc_reg.analysis_label.find("MotionCorrected") != std::string::npos, "Label uses MotionCorrected");
+    expect(std::isfinite(proc_reg.regression_fit.slope) && proc_reg.regression_fit.slope > 0.5,
+           "Regression slope accurately recovers ~1.4 motion coupling");
+    expect(aaplot::canonical_combine_mode("rwd") == "Regression", "Legacy 'rwd' maps to Regression");
+    expect(aaplot::canonical_combine_mode("ratio") == "Ratio", "Legacy 'ratio' maps to Ratio");
+
+    // Test Ratio mode too
+    cfg.combine_mode = "Ratio";
+    auto proc_ratio = aaplot::process_rwd_data(st1.recording, cfg, st1.working_markers, &cache);
+    expect(proc_ratio.analysis_trace.size() == proc_reg.analysis_trace.size(), "Ratio mode computes full trace");
+    expect(proc_ratio.fit_results.at("470").reused_from_cache, "Fit cache reused across combine mode change");
+
+    // Normalization in re-zeroed coordinates [0.0, 0.5] min
+    aaplot::RwdNormConfig ncfg;
+    ncfg.baseline_start_min = 0.0;
+    ncfg.baseline_end_min = 0.5;
+    auto norm = aaplot::calculate_rwd_normalization(proc_reg, ncfg);
+    expect(norm.dff_percent.size() == proc_reg.analysis_trace.size(), "dF/F0 computed");
+    expect(norm.zscore.size() == proc_reg.analysis_trace.size(), "Z-score computed");
+    expect(std::abs(norm.relative_time_min.front()) < 1e-6, "Normalized time starts at 0 after valid range crop");
+
+    // Event alignment using MotionCorrected + 410 + 470 so Batch can select any wavelength!
+    aaplot::RwdEventConfig ecfg;
+    ecfg.signal_keys = {"MotionCorrected", "410", "470"};
+    ecfg.selected_markers = {m};
+    ecfg.pre_seconds = 5.0;
+    ecfg.post_seconds = 15.0;
+    ecfg.baseline_seconds = 5.0;
+    auto evres = aaplot::calculate_rwd_events(proc_reg, ecfg);
+    expect(evres.by_signal.at("MotionCorrected").trials.size() == 1, "Event aligned 1 MotionCorrected trial");
+    expect(evres.by_signal.at("470").trials.size() == 1 && evres.by_signal.at("410").trials.size() == 1,
+           "Event aligned 470 and 410 channels alongside MotionCorrected");
+
+    // Non-destructive binary session save inside <folder>/<folder_name>-Analysis/ & instant reload
+    st1.has_saved_config = true;
+    st1.processing_config = cfg;
+    st1.norm_config = ncfg;
+    st1.event_heatmap_cmap = "jet";
+    st1.event_heatmap_auto = false;
+    st1.event_heatmap_vmin = -3.0;
+    st1.event_heatmap_vmax = 8.0;
+    st1.saved_fits = cache.snapshot();
+    fs::path analysis_dir = aaplot::get_analysis_directory(rwd_dir);
+    fs::create_directories(analysis_dir);
+    fs::path bin_path = analysis_dir / aaplot::kSessionBinaryFilename;
+    aaplot::save_session_binary(bin_path, st1);
+    expect(fs::exists(bin_path), "Binary .aafpa session file created inside <folder>-Analysis/");
+
+    auto st2 = aaplot::load_recording_session_auto(rwd_dir);
+    expect(st2.loaded_from_binary_cache, "Second load automatically restores from <folder>-Analysis/.aafpa");
+    expect(st2.recording.folder == rwd_dir, "Restored recording folder resolves to original recording folder");
+    expect(st2.working_markers.size() == st1.working_markers.size(), "Markers preserved across binary cache");
+    expect(std::abs(st2.working_markers.back().duration_s - 12.0) < 1e-6, "Marker duration_s preserved in .aafpa");
+    expect(st2.event_heatmap_cmap == "jet" && !st2.event_heatmap_auto && std::abs(st2.event_heatmap_vmax - 8.0) < 1e-6,
+           "Heatmap LUT and color scale preserved in .aafpa");
+    expect(st2.saved_fits.size() == st1.saved_fits.size(), "Cached bleaching fits preserved in .aafpa");
+
+    // Export default outputs: Batch Analysis Event dF/F0 CSV & Event Z-score CSV (all others optional!)
+    aaplot::RwdExportOptions eopts;
+    // Empty output_folder_name should auto-resolve to fixed output_<AnimalID>_<Channel>_<Wavelength>
+    eopts.heatmap_colormap = "jet";
+    eopts.heatmap_auto_scale = false;
+    eopts.heatmap_vmin = -3.0;
+    eopts.heatmap_vmax = 8.0;
+    expect(eopts.export_event_dff_csv && eopts.export_event_zscore_csv,
+           "Default exports Batch input Event dF/F0 CSV + Event Z-score CSV");
+    expect(!eopts.export_dff_csv && !eopts.export_zscore_csv && !eopts.export_event_overview_svg && !eopts.export_event_heatmap_png,
+           "All non-Batch-input exports unchecked by default");
+    // Also verify optional heatmap/svg export works when opted in
+    eopts.export_event_overview_svg = true;
+    eopts.export_event_heatmap_png = true;
+
+    std::vector<std::string> written;
+    auto out_dir = aaplot::export_rwd_tables_and_json(st1.recording, proc_reg, &norm, &evres, st1.working_markers, eopts, &written);
+    aaplot::export_rwd_figures(out_dir, proc_reg, &norm, &evres, st1.working_markers, eopts, &written);
+    expect(out_dir.parent_path() == analysis_dir, "Export output lives inside <folder>-Analysis/");
+    expect(out_dir.filename().string() == "output_rwd_rec_CH1_470",
+           "Fixed Pretreatment output folder name is output_<AnimalID>_<Channel>_<Wavelength> (got " + out_dir.filename().string() + ")");
+    expect(fs::exists(out_dir / "event_trials_ManualTone_dFF0.csv"), "Exported event_trials_ManualTone_dFF0.csv");
+    expect(fs::exists(out_dir / "event_trials_ManualTone_zscore.csv"), "Exported event_trials_ManualTone_zscore.csv");
+    expect(fs::exists(out_dir / "analysis_params.json"), "Exported analysis_params.json metadata file");
+    expect(fs::exists(out_dir / "event_aligned_dFF_zscore.svg"), "Exported event_aligned_dFF_zscore.svg");
+    expect(fs::exists(out_dir / "event_heatmap_ManualTone.png"), "Exported event_heatmap_ManualTone.png");
+    expect(!fs::exists(out_dir / "parameters_and_marker_edits.json"), "No duplicate legacy JSON written alongside .aafpa");
+
+    // Re-exporting same channel should overwrite in fixed folder instead of creating _2 duplicate!
+    auto out_dir_again = aaplot::export_rwd_tables_and_json(st1.recording, proc_reg, &norm, &evres, st1.working_markers, eopts, nullptr);
+    expect(out_dir_again == out_dir, "Re-export reuses fixed output_<AnimalID>_<Channel>_<Wavelength> folder");
+
+    // Also export a second channel subfolder (output_rwd_rec_CH2_470) to test multi-channel separation!
+    {
+        auto proc_ch2 = proc_reg;
+        proc_ch2.applied_config.source_channel = "CH2";
+        aaplot::RwdExportOptions ch2_opts = eopts;
+        auto out_ch2 = aaplot::export_rwd_tables_and_json(st1.recording, proc_ch2, &norm, &evres, st1.working_markers, ch2_opts, nullptr);
+        expect(out_ch2.filename().string() == "output_rwd_rec_CH2_470", "Second channel fixed folder name is output_rwd_rec_CH2_470");
+    }
+
+    // Also write a full-trace CSV to verify Batch IGNORES full-trace CSVs!
+    {
+        aaplot::RwdExportOptions ft_opts;
+        ft_opts.output_folder_name = "full_trace_only";
+        ft_opts.export_event_dff_csv = false;
+        ft_opts.export_event_zscore_csv = false;
+        ft_opts.export_zscore_csv = true;
+        aaplot::export_rwd_tables_and_json(st1.recording, proc_reg, &norm, nullptr, st1.working_markers, ft_opts, nullptr);
+    }
+
+    // In-memory InjectionFinder directly on loaded RwdRecording
+    aaplot::InjectionFinderConfig icfg;
+    icfg.start_min = 1.0;
+    icfg.end_min = 1.8;
+    icfg.threshold = 2.5;
+    icfg.min_duration_s = 0.5;
+    auto ires = aaplot::detect_injection_in_memory(st1.recording, icfg);
+    expect(ires.candidate.start_s >= 88.0 && ires.candidate.end_s <= 96.0,
+           "In-memory InjectionFinder detected synthetic 90-94 s artifact (got " +
+               std::to_string(ires.candidate.start_s) + ".." + std::to_string(ires.candidate.end_s) + ")");
+}
+
+void test_inper_direct_in_memory_load(const fs::path& tmp) {
+    fs::path inper_dir = tmp / "inper_rec";
+    create_synthetic_inper_db(inper_dir);
+
+    auto st = aaplot::load_recording_session_auto(inper_dir);
+    expect(st.recording.source_type.find("Inper") != std::string::npos, "Auto-detected Inper SQLite db");
+    expect(st.recording.time_s.size() >= 590, "Direct in-memory Inper load read ~600 frames");
+    expect(!st.working_markers.empty(), "Inper TTL Input1 marker extracted");
+    expect(st.working_markers.front().duration_s >= 4.5 && st.working_markers.front().duration_s <= 5.5,
+           "Inper TTL Input1 pulse duration (~5 s) preserved in duration_s");
+}
+
+void test_multi_source_fiber_batch(const fs::path& tmp) {
+    fs::path analysis_dir = tmp / "rwd_rec" / "rwd_rec-Analysis";
+    fs::path rwd_out = analysis_dir / "output_rwd_rec_CH1_470";
+    fs::path full_trace_csv = analysis_dir / "full_trace_only" / "zscore_trace.csv";
+    fs::path batch_out = tmp / "A_Dagla-cKO";
+
+    // Verify Batch IGNORES full-trace CSVs and ONLY accepts Event Trials CSVs!
+    auto ft_prev = aaplot::inspect_batch_item(full_trace_csv, "zscore");
+    expect(!ft_prev.valid && ft_prev.detected_type == "Ignored (Full Trace)",
+           "Batch inspector ignores full-trace zscore_trace.csv");
+
+    auto ev_prev = aaplot::inspect_batch_item(tmp / "rwd_rec", "zscore");
+    expect(ev_prev.valid && ev_prev.detected_type == "Event Z-score CSV",
+           "Batch inspector locates event_trials_*_zscore.csv inside <folder>-Analysis/");
+
+    auto ev_prev_dff = aaplot::inspect_batch_item(tmp / "rwd_rec", "dff");
+    expect(ev_prev_dff.valid && ev_prev_dff.detected_type == "Event dF/F0 CSV",
+           "Batch inspector locates event_trials_*_dFF0.csv when dF/F0 is selected");
+
+    // Sibling resolution: switching Metric from Z-score to dF/F0 on a directly queued *_zscore.csv resolves sibling *_dFF0.csv!
+    auto sib_dff = aaplot::inspect_batch_item(rwd_out / "event_trials_ManualTone_zscore.csv", "dff");
+    expect(sib_dff.valid && sib_dff.resolved_data_file.filename().string() == "event_trials_ManualTone_dFF0.csv",
+           "Switching Metric to dF/F0 resolves sibling event_trials_*_dFF0.csv automatically");
+
+    auto discovered = aaplot::discover_batch_items_in_folder(tmp / "rwd_rec", "zscore");
+    expect(discovered.size() == 2, "Folder scanner discovers BOTH CH1 and CH2 channel directories (ignoring full trace)");
+
+    auto disc_ch2 = aaplot::discover_batch_items_in_folder(tmp / "rwd_rec", "zscore", "", "CH2");
+    expect(disc_ch2.size() == 1 && disc_ch2[0].filename().string() == "output_rwd_rec_CH2_470",
+           "Channel filter isolates CH2 folder cleanly");
+
+    // Auto-detect metadata (channels, events, wavelengths) from queued items
+    auto meta = aaplot::discover_batch_metadata(discovered);
+    expect(meta.channels.size() == 2 && meta.channels[0] == "CH1" && meta.channels[1] == "CH2",
+           "Auto-detected CH1 and CH2 channels");
+    expect(meta.events.size() == 1 && meta.events[0] == "ManualTone",
+           "Auto-detected ManualTone event name");
+    expect(meta.wavelengths.size() == 1 && meta.wavelengths[0] == "470",
+           "Auto-detected 470 nm analysis wavelength");
+
+    // Run batch with dF/F0 + CH2 + MotionCorrected and verify auto subfolder naming,
+    // 30pt default fonts, custom trace/axis widths, and Shadow event marker BELOW traces!
+    {
+        aaplot::FiberBatchConfig dcfg;
+        expect(std::abs(dcfg.title_font_pt - 30.0) < 1e-6 &&
+               std::abs(dcfg.xlabel_font_pt - 30.0) < 1e-6 &&
+               std::abs(dcfg.ylabel_font_pt - 30.0) < 1e-6 &&
+               std::abs(dcfg.tick_font_pt - 30.0) < 1e-6 &&
+               std::abs(dcfg.legend_font_pt - 30.0) < 1e-6,
+               "All Batch plot font sizes default to 30 pt");
+        expect(std::abs(dcfg.x_tick_step - 10.0) < 1e-6 &&
+               std::abs(dcfg.y_max - 30.0) < 1e-6 &&
+               std::abs(dcfg.y_tick_step - 10.0) < 1e-6 &&
+               std::abs(dcfg.auc_end - 30.0) < 1e-6 &&
+               !dcfg.show_sem_band &&
+               std::abs(dcfg.individual_trace_width - 2.0) < 1e-6 &&
+               std::abs(dcfg.mean_trace_width - 5.0) < 1e-6 &&
+               std::abs(dcfg.axis_line_width - 2.0) < 1e-6 &&
+               std::abs(dcfg.event_dash_width - 5.0) < 1e-6 &&
+               std::abs(dcfg.event_dash_len - 20.0) < 1e-6 &&
+               std::abs(dcfg.event_dash_gap - 20.0) < 1e-6,
+               "Default Batch parameters match user screenshot preset");
+
+        // Verify Preview-only mode (write_files = false) computes traces without writing any folder/files!
+        {
+            aaplot::FiberBatchConfig pcfg = dcfg;
+            pcfg.input_items = discovered;
+            pcfg.output_dir = tmp / "should_not_be_created";
+            pcfg.write_files = false;
+            auto pres = aaplot::run_fiber_batch_analysis(pcfg);
+            expect(!pres.file_metrics.empty() && !fs::exists(pcfg.output_dir),
+                   "Preview-only Batch mode computes results in memory without writing files to disk");
+        }
+        dcfg.input_items = discovered;
+        dcfg.output_dir = batch_out;
+        dcfg.signal_preference = "dff";
+        dcfg.wavelength_filter = "MotionCorrected";
+        dcfg.channel_filter = "CH2";
+        dcfg.align_marker_name = "ManualTone";
+        dcfg.individual_trace_width = 1.4;
+        dcfg.mean_trace_width = 3.2;
+        dcfg.axis_line_width = 2.0;
+        dcfg.tick_length_px = 8.0;
+        dcfg.tick_label_pad_px = 10.0;
+        dcfg.xlabel_pad_px = 12.0;
+        dcfg.ylabel_pad_px = 12.0;
+        dcfg.event_marker_style = "shadow";
+        dcfg.event_duration = 5.0;
+        dcfg.event_shadow_color = "#38BDF8";
+        dcfg.event_shadow_alpha = 0.35;
+        auto dres = aaplot::run_fiber_batch_analysis(dcfg);
+        auto sh_panels = aaplot::build_fiber_batch_panels(dcfg, dres);
+        expect(!sh_panels.empty() && sh_panels[0].regions.size() == 1 && sh_panels[0].vlines.empty(),
+               "Shadow mode puts event duration in regions (below data curves) and omits dashed vline");
+        expect(std::abs(sh_panels[0].series.front().line_width - 1.4) < 1e-6 &&
+               std::abs(sh_panels[0].series.back().line_width - 3.2) < 1e-6,
+               "Custom single-animal and averaged trace line widths applied");
+        aaplot::export_fiber_batch_svg(dcfg, dres);
+        aaplot::export_fiber_batch_png(dcfg, dres);
+        expect(dres.file_metrics.size() == 1, "dF/F0 CH2 batch loaded 1 channel item cleanly");
+        expect(dres.output_dir.parent_path() == batch_out, "Batch created subfolder inside user-selected output_dir");
+        expect(dres.output_dir.filename().string() == "A_Dagla-cKO_dFF0_ManualTone_CH2_MotionCorrected_470nm",
+               "Batch subfolder matches <Parent>_<Metric>_<Event>_<Channel>_<Wavelength> (got " + dres.output_dir.filename().string() + ")");
+        expect(fs::exists(dres.plot_svg_path) && fs::exists(dres.plot_png_path) && fs::exists(dres.metrics_csv_path),
+               "dF/F0 batch exported plot.svg, plot.png, and metrics.csv");
+    }
+
+    // Also verify Dashed Line mode puts dashed line in vlines (ABOVE data curves) with custom width & spacing!
+    {
+        aaplot::FiberBatchConfig bcfg;
+        bcfg.input_items = {tmp / "rwd_rec"};
+        bcfg.output_dir = batch_out;
+        bcfg.signal_preference = "zscore";
+        bcfg.wavelength_filter = "410";
+        bcfg.time_unit = "s";
+        bcfg.auto_scale = true;
+        bcfg.plot_title = "410 nm Control Batch";
+        bcfg.event_marker_style = "dashed";
+        bcfg.event_dash_width = 2.4;
+        bcfg.event_dash_len = 10.0;
+        bcfg.event_dash_gap = 6.0;
+        expect(std::abs(bcfg.plot_width_in - 4.0) < 1e-6 && std::abs(bcfg.plot_height_in - 3.0) < 1e-6,
+               "Batch plot defaults to 4:3 aspect ratio");
+
+        auto bres = aaplot::run_fiber_batch_analysis(bcfg);
+        auto dp = aaplot::build_fiber_batch_panels(bcfg, bres);
+        expect(!dp.empty() && dp[0].vlines.size() == 1 && dp[0].regions.empty() &&
+               std::abs(dp[0].vlines[0].line_width - 2.4) < 1e-6 &&
+               std::abs(dp[0].vlines[0].dash_len - 10.0) < 1e-6 &&
+               std::abs(dp[0].vlines[0].dash_gap - 6.0) < 1e-6,
+               "Dashed mode places custom dashed line in vlines (above traces) with custom width & dash/gap spacing");
+        aaplot::export_fiber_batch_svg(bcfg, bres);
+        expect(bres.file_metrics.size() == 2, "FiberBatch expanded animal folder into CH1 and CH2 separately");
+        expect(bres.file_metrics[0].file_stem.find("rwd_rec / output_rwd_rec_CH") != std::string::npos,
+               "Batch display name preserves <AnimalID> / <ChannelFolder> hierarchy");
+        expect(bres.output_dir.filename().string() == "A_Dagla-cKO_zscore_ManualTone_AllCH_410nm",
+               "410 nm multi-channel batch subfolder named cleanly (got " + bres.output_dir.filename().string() + ")");
+        expect(bres.auto_x_min <= -4.9 && bres.auto_x_max >= 14.9, "Batch auto-scale computed exact event time window in s");
+        expect(fs::exists(bres.plot_svg_path), "FiberBatch exported 4:3 SVG plot");
+        expect(fs::exists(bres.metrics_csv_path), "FiberBatch exported metrics CSV");
+    }
+
+    // Non-destructive verification against user's real Footshock folder (if present on disk; writes only to tmp)
+    fs::path real_cohort("D:/AgentStudy/Footshock/BLA/A_Dagla-cKO/20241020_DaglaKO_mAEA2AGBLA2410_0.5mA_footshock");
+    if (fs::is_directory(real_cohort)) {
+        auto real_disc = aaplot::discover_batch_items_in_folder(real_cohort, "zscore");
+        auto real_meta = aaplot::discover_batch_metadata(real_disc);
+        expect(!real_disc.empty(), "Real Footshock cohort discovered channel folders (" + std::to_string(real_disc.size()) + ")");
+        expect(std::find(real_meta.channels.begin(), real_meta.channels.end(), "CH1") != real_meta.channels.end() &&
+               std::find(real_meta.channels.begin(), real_meta.channels.end(), "CH2") != real_meta.channels.end(),
+               "Real Footshock cohort auto-detected CH1 & CH2");
+        expect(std::find(real_meta.events.begin(), real_meta.events.end(), "shock") != real_meta.events.end(),
+               "Real Footshock cohort auto-detected 'shock' event");
+
+        aaplot::FiberBatchConfig rcfg;
+        rcfg.input_items = real_disc;
+        rcfg.output_dir = tmp / "A_Dagla-cKO_real_test";
+        rcfg.signal_preference = "dff";
+        rcfg.wavelength_filter = "MotionCorrected";
+        rcfg.channel_filter = "CH2";
+        rcfg.align_marker_name = "shock";
+        auto rres = aaplot::run_fiber_batch_analysis(rcfg);
+        expect(rres.file_metrics.size() == 4, "Real Footshock cohort loaded dF/F0 for all 4 mice CH2 (got " + std::to_string(rres.file_metrics.size()) + ")");
+        expect(rres.output_dir.filename().string() == "A_Dagla-cKO_real_test_dFF0_shock_CH2_MotionCorrected_470nm",
+               "Real Footshock dF/F0 output subfolder named accurately (got " + rres.output_dir.filename().string() + ")");
+    }
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    QApplication app(argc, argv);
+
+    fs::path tmp = fs::temp_directory_path() / "aafpa_v1_test_suite";
+    if (fs::exists(tmp)) fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    try {
+        test_rwd_pipeline_and_binary_cache(tmp);
+        test_inper_direct_in_memory_load(tmp);
+        test_multi_source_fiber_batch(tmp);
+    } catch (const std::exception& e) {
+        std::cerr << "[EXCEPTION] " << e.what() << "\n";
+        ++g_failed;
+    }
+
+    std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
+    fs::remove_all(tmp);
+    return g_failed == 0 ? 0 : 1;
+}
