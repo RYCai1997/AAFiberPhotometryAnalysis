@@ -4,19 +4,19 @@
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![Qt6](https://img.shields.io/badge/Qt-6-41CD52.svg)](CMakeLists.txt)
 
-> **中英双语文档 / Bilingual Documentation**: [中文说明](#中文说明) | [English Documentation](#english-documentation)
+> **中英双语文档 / Bilingual Documentation**: [中文说明](#中文说明) | [English Documentation](#english-documentation) | [参考文献 / References](#参考文献--references) | [作者与致谢 / Authors & Acknowledgements](#作者与致谢--authors--acknowledgements)
 
 ---
 
 ## 中文说明
 
-**AAFiberPhotometryAnalysis v1.0** 是一款基于 **C++20 / Qt6** 开发的原生桌面端光纤记录（Fiber Photometry）分析软件，覆盖从**单记录预处理（Single Recording Analysis）**到**多动物/多通道批量事件对齐与出版级作图（Fiber Trace Batch）**的完整工作流。本软件以 **GNU GPL v3.0** 协议开源。
+**AAFiberPhotometryAnalysis v1.0** 是一款基于 **C++20 / Qt6** 开发的原生桌面端光纤记录（Fiber Photometry）分析软件，覆盖从**单记录预处理（Single Recording Analysis）**到**多动物/多通道批量事件对齐与出版级作图（Fiber Trace Batch）**的完整工作流<sup>[1, 6]</sup>。本软件以 **GNU GPL v3.0** 协议开源。
 
 ### 1. 核心特性
 - **原生直接读取，不修改原始数据**：自动识别 RWD（CSV）与 Inper（SQLite `data.db`）格式，所有分析缓存与导出文件均隔离保存在 `<原始文件夹>/<原始文件夹名>-Analysis/` 内。
-- **二进制会话缓存（`.aafpa`）**：自动保存并恢复 Marker 编辑、光漂白拟合参数与曲线缓存，二次打开秒级加载。
-- **严谨的三步预处理工作流**：`Offset / F0 & 光漂白矫正` → `有效区间裁切与时间归零` → `运动伪影矫正（Regression / Ratio）`。
-- **多通道 & 分波长批量分析**：支持按动物、通道（`CH1`/`CH2`）、事件名（自动识别）和荧光波长（`MotionCorrected` / `470` / `410` / `560`）灵活筛选与分组统计。
+- **节点式二进制会话缓存（`.aafpa`）**：仅在关键节点操作时自动保存 Marker 编辑、光漂白拟合参数与曲线缓存，二次打开秒级加载且大幅降低磁盘 I/O。
+- **严谨的三步预处理工作流**：`Offset / F0 & 光漂白矫正`<sup>[1–3, 6]</sup> → `有效区间裁切与时间归零` → `运动伪影矫正（Regression / Ratio）`<sup>[1, 2, 4, 5, 8–10]</sup>。
+- **多通道 & 分波长批量分析**：支持按动物、通道（`CH1`/`CH2`）、事件名（自动识别）和荧光波长（`MotionCorrected` / `470` / `410` / `560`）灵活筛选与分组统计（`dF/F0`、`Z-score` 与梯形积分 `AUC`）<sup>[1, 7, 8]</sup>。
 - **出版级固定比例作图**：白底纯黑轴、默认 `30 pt` 字体、支持自定义比例、线宽、轴线/刻度/标题间距、事件标记（虚线位于数据上方 / Shadow 位于数据下方），先预览后保存，同步输出矢量 `plot.svg` 与高分 `plot.png`。
 
 ---
@@ -37,16 +37,16 @@
      - 手动输入时间与 duration 添加单个 Marker，或按 `Shift + 左键点击` 在曲线上点选添加；
      - 批量生成等间隔 Marker 序列（指定起始时间、间隔、duration 与个数）或从 CSV 批量导入；
      - 在表格或图上单选/多选（`点击`、`Ctrl+点击`、`Alt+框选`）后**右键**批量修改名称、duration、时间偏移或删除；
-     - 内置 **`InjectionFinder`** 工具：直接对内存中的 RWD/Inper 信号自动检测注射伪影窗口并一键转为 Marker。
+     - 内置 **`InjectionFinder`** 工具：基于中位数绝对偏差（MAD）稳健异常检测<sup>[11]</sup>，直接对内存中的 RWD/Inper 信号自动检测注射伪影窗口并一键转为 Marker。
 
 3. **`3. Single Trace Analysis`（单条曲线分析与导出）**
    - **Tab 1 — `1. Fit`（严格按 3 步顺序执行）**：
-     1. **Channel, Offset, F0 & Bleaching Correction**：选择通道（如 `CH1`、`CH2`），点击 `Auto-Search Offset & F0` 全局搜索最低稳定暗底值 `Offset` 及下降前稳定平台 `F0`（图上实时显示水平参考线），配置拟合模型（`Double Exponential` / `Single Exponential` / `Linear` / `Penalized airPLS` / `None`）后点击 **`Apply Bleaching Correction`**，右侧刷新漂白矫正后的 470/410 曲线。
+     1. **Channel, Offset, F0 & Bleaching Correction**：选择通道（如 `CH1`、`CH2`），点击 `Auto-Search Offset & F0` 利用滑动窗口中位数与 MAD 稳健统计<sup>[11]</sup>全局搜索最低稳定暗底值 `Offset` 及下降前稳定平台 `F0`（图上实时显示水平参考线）；配置光漂白拟合模型——支持双指数/单指数衰减与线性模型（采用 Levenberg–Marquardt 结合 Soft-L1 鲁棒损失优化<sup>[1, 6, 9, 10]</sup>），或非参数自适应迭代重加权惩罚最小二乘 **`Penalized airPLS`**<sup>[2, 3]</sup>，支持加法（`F - fit + F0`）与乘法（`F / fit * F0`）矫正形式——点击 **`Apply Bleaching Correction`** 后右侧刷新漂白矫正后的 470/410 曲线。
      2. **Valid Data Range**：设定有效分析时间段并点击 **`Apply Valid Range (Crop & Zero Time)`**，裁切后时间轴自动从 `0` 开始重新计时（例如 `41–61 min` 重映射为 `0–20 min`）。
-     3. **Motion Correction**：选择分析信号（如 `470 nm`）、参考信号（如 `410 nm`）及矫正方式（**`Regression`** 鲁棒 Soft-L1 回归拟合 或 **`Ratio`** 比值法），点击 **`Apply Motion Correction`** 生成 `MotionCorrected` 信号。
+     3. **Motion Correction**：利用等吸收点（isosbestic，如 410 nm）参考通道<sup>[1, 4, 5]</sup>选择分析信号、参考信号及矫正方式——**`Regression`**（基于 Soft-L1 鲁棒回归将参考通道映射至信号通道并扣除运动伪影<sup>[1, 2, 4, 8, 10]</sup>）或 **`Ratio`**（双波长比值归一化<sup>[1, 5]</sup>），点击 **`Apply Motion Correction`** 生成 `MotionCorrected` 信号。
      - 顶部提供 **`Reset Trace to Raw`** 回退键，随时将当前通道重置回原始未处理状态重新分析。
-   - **Tab 2 — `2. Trace`**：查看原始/拟合/矫正曲线，配置平滑、降采样及全记录 `dF/F0`、`Z-score` 基线。
-   - **Tab 3 — `3. Events`**：默认同时选中 `MotionCorrected` 与各原始波长（`470` / `410` 等），按选定 Marker 对齐计算每个 Trial 的 `dF/F0` 与 `Z-score`；伪彩热图支持切换色阶（`Blue-Green-Yellow`、`Jet`、`RdBu_r`、`Parula`、`Plasma`）、手动色标范围（Min/Max）及与曲线联动的时间轴缩放。
+   - **Tab 2 — `2. Trace`**：查看原始/拟合/矫正曲线，配置平滑、降采样及全记录 `dF/F0`、`Z-score` 基线<sup>[1, 7]</sup>。
+   - **Tab 3 — `3. Events`**：默认同时选中 `MotionCorrected` 与各原始波长（`470` / `410` 等），按选定 Marker 与事件前基线窗对齐计算每个 Trial 的 `dF/F0` 与 `Z-score`（支持单 Trial SD 与 Pooled Baseline SD）<sup>[1, 7, 8]</sup>；伪彩热图支持切换色阶（`Blue-Green-Yellow`、`Jet`、`RdBu_r`、`Parula`、`Plasma`）、手动色标范围（Min/Max）及与曲线联动的时间轴缩放。
    - **Tab 4 — `4. Export`**：
      - 输出目录名自动固定为 `output_<动物编号>_<通道>_<荧光波长>`（位于 `<动物目录>/<动物目录>-Analysis/` 下）；
      - 默认勾选 Batch 分析所需的 **Event dF/F0 CSV** 与 **Event Z-score CSV**（取消勾选时弹窗提示），其他全记录/图件均为可选并自动记忆上次选择；
@@ -62,7 +62,7 @@
    - 可在 `Z-score (Event Trials)` 与 `dF/F0 (%) (Event Trials)` 之间随时无缝切换；
    - 可按 `Trace / Wavelength` 选择 `Auto (MotionCorrected first)`、`MotionCorrected`、`470 nm`、`410 nm` 或 `560 nm`。
 3. **预览与样式微调（不自动写盘）**：
-   - 点击 **`Preview Batch Plot`** 在内存中计算均值/SD/SEM/AUC 并刷新右侧固定比例白底预览图与 `Metrics` 表；
+   - 点击 **`Preview Batch Plot`** 在内存中计算群体 Mean/SD/SEM 与每只动物/通道在设定时间窗内的带符号梯形积分 **AUC**（单位：`Z-score·s` 或 `% dF/F0·s`，按时间步长加权积分）<sup>[1, 7, 8]</sup>，并刷新右侧固定比例白底预览图与 `Metrics` 表；
    - 右侧预览区固定画布比例不随窗口拉伸，按住 **`Ctrl + 滚轮`** 可缩放视图（右上角实时显示 `Zoom: XX%`），取消了普通滚轮移轴与图内数据缩放；
    - 可自定义图像比例（`4:3` / `1:1` / `16:9` / `3:2` / 自定义 `W x H`）、单动物与平均线宽、坐标轴线宽、Tick 长度、Tick 数字与轴距离、轴标题与轴距离、各文本元素独立字体与字号（默认 `30 pt`）、以及事件标记（**虚线**位于数据曲线上方，可调线宽/虚线长/间隔/颜色；**Shadow** 位于数据曲线下方，可调事件时长/透明度/颜色）。
 4. **手动保存（`Save Batch`）**：
@@ -121,13 +121,13 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ## English Documentation
 
-**AAFiberPhotometryAnalysis v1.0** is a native **C++20 / Qt6** desktop workstation for fiber photometry preprocessing (**Single Recording Analysis**) and multi-animal / multi-channel event-aligned batch visualization (**Fiber Trace Batch**). Released under the **GNU General Public License v3.0 (GPL-3.0)**.
+**AAFiberPhotometryAnalysis v1.0** is a native **C++20 / Qt6** desktop workstation for fiber photometry preprocessing (**Single Recording Analysis**) and multi-animal / multi-channel event-aligned batch visualization (**Fiber Trace Batch**)<sup>[1, 6]</sup>. Released under the **GNU General Public License v3.0 (GPL-3.0)**.
 
 ### 1. Key Features
 - **Non-Destructive Native Loading**: Directly reads **RWD CSV** (`Fluorescence.csv` + `Events.csv`) and **Inper SQLite** (`data.db`) without ever altering raw recording files. All caches and exported outputs are stored under `<RecordingFolder>/<RecordingFolder>-Analysis/`.
-- **Binary Session Cache (`.aafpa`)**: Automatically persists marker edits, processing parameters, and bleaching fit curves for instant reload.
-- **Structured 3-Step Single-Trace Pretreatment**: `1. Channel, Offset, F0 & Bleaching Correction` → `2. Valid Data Range (Crop & Zero Time)` → `3. Motion Correction (Regression / Ratio)`, with one-click `Reset Trace to Raw`.
-- **Multi-Channel & Multi-Wavelength Batch Analysis**: Automatically discovers `<AnimalID>/<AnimalID>-Analysis/<ChannelFolder>/event_trials_*.csv`, auto-detects channel and event names, switches cleanly between `Z-score` and `dF/F0 (%)`, and selects `MotionCorrected`, `470 nm`, `410 nm`, or `560 nm`.
+- **Milestone Binary Session Cache (`.aafpa`)**: Persists marker edits, processing parameters, and bleaching fit curves at key pipeline milestones for instant reload with minimal disk I/O.
+- **Structured 3-Step Single-Trace Pretreatment**: `1. Channel, Offset, F0 & Bleaching Correction`<sup>[1–3, 6]</sup> → `2. Valid Data Range (Crop & Zero Time)` → `3. Motion Correction (Regression / Ratio)`<sup>[1, 2, 4, 5, 8–10]</sup>, with one-click `Reset Trace to Raw`.
+- **Multi-Channel & Multi-Wavelength Batch Analysis**: Automatically discovers `<AnimalID>/<AnimalID>-Analysis/<ChannelFolder>/event_trials_*.csv`, auto-detects channel and event names, switches cleanly between `Z-score` and `dF/F0 (%)`, and selects `MotionCorrected`, `470 nm`, `410 nm`, or `560 nm` with group statistics and trapezoidal AUC<sup>[1, 7, 8]</sup>.
 - **Publication-Ready Plotting**: Always renders white-background figures with pure black (`#000000`) axes and ticks (even in Dark Mode), `30 pt` default typography, customizable aspect ratio, individual/mean trace widths, axis/tick/label spacing, and layered event markers (**Dashed Line** above traces or **Shadow** below traces). Fixed-ratio preview with `Ctrl + Wheel` zoom and explicit `Preview Batch Plot` → `Save Batch` workflow exporting both `plot.svg` and high-DPI `plot.png`.
 
 ---
@@ -141,14 +141,14 @@ $env:QT_QPA_PLATFORM = "offscreen"
 2. **`2. Marker Check`**
    - Loads markers (including TTL pulse durations) from RWD `Events.csv` or Inper `data.db`.
    - Add single markers manually or via `Shift + Click` on the plot, generate regular marker trains (interval, duration, count), import CSVs, or multi-select markers (`Click`, `Ctrl+Click`, `Alt+Drag`) and **Right-Click** to batch edit Name, Duration, Time/Shift, or Delete.
-   - Built-in **InjectionFinder** detects injection artifacts directly on in-memory RWD or Inper signals.
+   - Built-in **InjectionFinder** uses robust median absolute deviation (MAD) outlier detection<sup>[11]</sup> to locate injection artifacts directly on in-memory RWD or Inper signals.
 3. **`3. Single Trace Analysis`**
    - **`1. Fit` (3-Step Pipeline)**:
-     1. **Offset, F0 & Bleaching Correction**: Choose channel (`CH1`, `CH2`, ...), click **`Auto-Search Offset & F0`** to locate the lowest stable dark floor (`Offset`) and pre-drop stable plateau (`F0`) with visual guide lines, select a bleaching model (`Double Exponential`, `Single Exponential`, `Linear`, `Penalized airPLS`, `None`), and click **`Apply Bleaching Correction`**.
+     1. **Offset, F0 & Bleaching Correction**: Choose channel (`CH1`, `CH2`, ...), click **`Auto-Search Offset & F0`** to locate the lowest stable dark floor (`Offset`) and pre-drop stable plateau (`F0`) using sliding-window median/MAD statistics<sup>[11]</sup> (displayed as horizontal guide lines), select a bleaching model—parametric `Double Exponential`, `Single Exponential`, or `Linear` optimized via Levenberg–Marquardt with Soft-L1 robust loss<sup>[1, 6, 9, 10]</sup>, or non-parametric **`Penalized airPLS`**<sup>[2, 3]</sup> (additive or multiplicative form)—and click **`Apply Bleaching Correction`**.
      2. **Valid Data Range**: Crop the valid time interval and click **`Apply Valid Range (Crop & Zero Time)`** so time restarts cleanly at `0`.
-     3. **Motion Correction**: Select Analysis & Reference wavelengths and mode (**`Regression`** soft-L1 fit or **`Ratio`**), then click **`Apply Motion Correction`** to compute `MotionCorrected`.
-   - **`2. Trace`**: Inspect raw/fitted/corrected traces, apply display smoothing/downsampling, and compute full-trace `dF/F0` & `Z-score`.
-   - **`3. Events`**: Aligns `MotionCorrected` together with `470`/`410`/`560` channels by default. Includes selectable heatmap LUTs (`Blue-Green-Yellow`, `Jet`, `RdBu_r`, `Parula`, `Plasma`), custom color-scale Min/Max, and synchronized X-axis zooming across curves and heatmaps.
+     3. **Motion Correction**: Using an isosbestic control channel (e.g., 410 nm)<sup>[1, 4, 5]</sup>, choose Analysis & Reference wavelengths and mode—**`Regression`** (robust Soft-L1 linear motion fit<sup>[1, 2, 4, 8, 10]</sup>) or **`Ratio`** (dual-wavelength ratiometric normalization<sup>[1, 5]</sup>)—then click **`Apply Motion Correction`** to compute `MotionCorrected`.
+   - **`2. Trace`**: Inspect raw/fitted/corrected traces, apply display smoothing/downsampling, and compute full-trace `dF/F0` & `Z-score`<sup>[1, 7]</sup>.
+   - **`3. Events`**: Aligns `MotionCorrected` together with `470`/`410`/`560` channels by default, computing per-trial `dF/F0` and `Z-score` (own-trial or pooled baseline SD)<sup>[1, 7, 8]</sup>. Includes selectable heatmap LUTs (`Blue-Green-Yellow`, `Jet`, `RdBu_r`, `Parula`, `Plasma`), custom color-scale Min/Max, and synchronized X-axis zooming across curves and heatmaps.
    - **`4. Export`**:
      - Fixed output subfolder name: `output_<AnimalID>_<Channel>_<Wavelength>` inside `<Folder>-Analysis/`.
      - Defaults to the two Batch input CSVs (`Event dF/F0 CSV` and `Event Z-score CSV`); remembers user checkbox preferences and warns if Batch inputs are unchecked.
@@ -158,7 +158,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 1. **Dual-Pane Picker**: Browse folders on the right and transfer selected cohort, animal, or channel folders to the left queue via `<- Add` / `<- Scan Folder`. Multi-channel folders expand automatically; full-trace CSVs are ignored.
 2. **Auto-Detection & Filtering**: `Channel (Auto)` and `Event (Auto)` populate automatically from `analysis_params.json`, folder names, and `event_trials_<Event>_*.csv` filenames. Switch freely between `Z-score` and `dF/F0 (%)` and between `MotionCorrected`, `470 nm`, `410 nm`, and `560 nm`.
 3. **Fixed-Ratio Preview (`Preview Batch Plot`)**:
-   - Computes aligned traces, group Mean/SD/SEM, and AUC in memory without writing to disk.
+   - Computes aligned traces, group Mean/SD/SEM, and per-item signed trapezoidal **AUC** (time-weighted integral in `Z-score·s` or `% dF/F0·s`)<sup>[1, 7, 8]</sup> in memory without writing to disk.
    - The right preview displays a fixed-aspect-ratio white figure canvas (does not stretch on window resize). Hold **`Ctrl + Mouse Wheel`** to zoom the preview (`20%–400%`, displayed as a top-right `Zoom: XX%` badge). Data pan/zoom via mouse wheel/drag is disabled.
    - Customize aspect ratio, single/averaged trace widths, axis width, tick length, tick-to-axis distance, title-to-axis distance, independent fonts & point sizes (all default to `30 pt`), and event marker style (**Dashed Line** above traces with customizable width/dash/gap/color, or **Shadow** below traces with customizable duration/opacity/color).
 4. **Explicit Export (`Save Batch`)**:
@@ -201,6 +201,29 @@ bin\AAFiberPhotometryAnalysis.exe --version
 bin\AAFiberPhotometryAnalysis.exe inper <data.db_or_dir> [-o out_dir] [--batch] [--overwrite]
 bin\AAFiberPhotometryAnalysis.exe injection <Fluorescence.csv> [-e Events.csv] [-o out_dir]
 ```
+
+---
+
+## 参考文献 / References
+
+1. **Simpson, E. H., Akam, T., Patriarchi, T., Blanco-Pozo, M., Burgeno, L. M., Mohebi, A., Cragg, S. J., & Walton, M. E. (2024).** Lights, fiber, action! A primer on in vivo fiber photometry. *Neuron*, 112(5), 718–739. https://doi.org/10.1016/j.neuron.2023.11.016
+2. **Martianova, E., Aronson, S., & Proulx, C. D. (2019).** Multi-fiber photometry to record neural activity in freely-moving animals. *Journal of Visualized Experiments (JoVE)*, (152), e60278. https://doi.org/10.3791/60278
+3. **Zhang, Z.-M., Chen, S., & Liang, Y.-Z. (2010).** Baseline correction using adaptive iteratively reweighted penalized least squares. *Analyst*, 135(5), 1138–1146. https://doi.org/10.1039/b922045c
+4. **Lerner, T. N., Shilyansky, C., Davidson, T. J., Evans, K. E., Beier, K. T., Zalocusky, K. A., Crow, A. K., Malenka, R. C., Luo, L., Tomer, R., & Deisseroth, K. (2015).** Intact-brain analyses reveal distinct information carried by SNc dopamine subcircuits. *Cell*, 162(3), 635–647. https://doi.org/10.1016/j.cell.2015.07.014
+5. **Kim, C. K., Yang, S. J., Pichamoorthy, N., Young, N. P., Kauvar, I., Jennings, J. H., Lerner, T. N., Berndt, A., Lee, S. Y., Ramakrishnan, C., Davidson, T. J., Yuen, E. H., Susman, M., Ganguli, S., & Deisseroth, K. (2016).** Simultaneous fast measurement of circuit dynamics at multiple sites across the mammalian brain. *Nature Methods*, 13(4), 325–328. https://doi.org/10.1038/nmeth.3770
+6. **Akam, T., & Walton, M. E. (2019).** pyPhotometry: Open source Python based hardware and software for fiber photometry data acquisition. *Scientific Reports*, 9, 3521. https://doi.org/10.1038/s41598-019-39724-y
+7. **Bruno, C. A., O'Brien, C., Bryant, S., Mejaes, J. I., Estrin, D. J., Pizzano, C., & Barker, D. J. (2021).** pMAT: An open-source software suite for the analysis of fiber photometry data. *Pharmacology Biochemistry and Behavior*, 201, 173093. https://doi.org/10.1016/j.pbb.2020.173093
+8. **Sherathiya, V. N., Schaid, M. D., Seiler, J. L., Lopez, G. C., & Lerner, T. N. (2021).** GuPPy, a Python toolbox for the analysis of fiber photometry data. *Scientific Reports*, 11, 24212. https://doi.org/10.1038/s41598-021-03626-9
+9. **Marquardt, D. W. (1963).** An algorithm for least-squares estimation of nonlinear parameters. *Journal of the Society for Industrial and Applied Mathematics*, 11(2), 431–441. https://doi.org/10.1137/0111030
+10. **Triggs, B., McLauchlan, P. F., Hartley, R. I., & Fitzgibbon, A. W. (2000).** Bundle adjustment — A modern synthesis. In *Vision Algorithms: Theory and Practice* (LNCS, Vol. 1883, pp. 298–372). Springer. https://doi.org/10.1007/3-540-44480-7_21
+11. **Leys, C., Ley, C., Klein, O., Bernard, P., & Licata, L. (2013).** Detecting outliers: Do not use standard deviation around the mean, use absolute deviation around the median. *Journal of Experimental Social Psychology*, 49(4), 764–766. https://doi.org/10.1016/j.jesp.2013.03.013
+
+---
+
+## 作者与致谢 / Authors & Acknowledgements
+
+- **中文**：本项目由**北京大学李毓龙实验室蔡儒仪博士**开发制作，在 **Codex**、**Gemini** 与 **DeepSeek** 的协助下完成；**李毓龙实验室的谢书博士与王欢博士**参与了本项目的相关工作。本 README 文件由 **Gemini4 Neon** 整理。
+- **English**: This project was developed by **Dr. Ruyi Cai** from **Prof. Yulong Li's Lab at Peking University**, with assistance from **Codex**, **Gemini**, and **DeepSeek**. **Dr. Shu Xie** and **Dr. Huan Wang** from **Yulong Li's Lab** also participated in and contributed to this project. This README was organized by **Gemini4 Neon**.
 
 ---
 

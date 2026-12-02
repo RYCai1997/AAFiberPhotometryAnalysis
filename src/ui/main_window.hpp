@@ -11,6 +11,7 @@
 #include <QMainWindow>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QTimer>
 
 #include <optional>
 #include <vector>
@@ -33,11 +34,16 @@ private slots:
     void onSessionStateChanged(const SessionState& st);
 
 private:
-    void persistSessionBinaryAsync();
+    void schedulePersistSessionBinary();
+    void runSerializedSessionSave();
     void applyThemeToAll(ThemeMode mode);
 
     ThemeMode theme_mode_ = ThemeMode::Light;
     std::optional<SessionState> current_session_;
+    QTimer* save_debounce_timer_ = nullptr;
+    bool save_in_flight_ = false;
+    bool save_pending_ = false;
+    bool markers_dirty_ = false;
 
     QStackedWidget* stack_ = nullptr;
     std::vector<QPushButton*> nav_buttons_;

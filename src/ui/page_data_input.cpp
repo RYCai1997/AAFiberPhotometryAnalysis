@@ -194,7 +194,10 @@ void PageDataInput::loadSelectedPath(bool force_raw) {
     qs.setValue("last_input_path", p);
 
     log_view_->clear();
+    // Free previous raw preview plot vectors immediately before loading the next folder!
+    plot_view_->canvas()->setPanels({});
     cancel_flag_.store(false, std::memory_order_relaxed);
+    const uint64_t gen = ++load_gen_;
     setBusy(true);
 
     auto log_cb = [this](const std::string& msg) {
@@ -203,17 +206,19 @@ void PageDataInput::loadSelectedPath(bool force_raw) {
     };
 
     std::filesystem::path fpath(p.toStdString());
-    (void)QtConcurrent::run([this, fpath, force_raw, log_cb]() {
+    (void)QtConcurrent::run([this, fpath, force_raw, log_cb, gen]() {
         try {
             SessionState st = load_recording_session_auto(fpath, force_raw, log_cb, &cancel_flag_);
-            QMetaObject::invokeMethod(this, [this, st = std::move(st)]() mutable {
+            QMetaObject::invokeMethod(this, [this, gen, st = std::move(st)]() mutable {
+                if (gen != load_gen_) return;
                 setBusy(false);
                 displaySessionSummary(st);
                 emit sessionLoaded(st);
             }, Qt::QueuedConnection);
         } catch (const std::exception& e) {
             QString err = QString::fromStdString(e.what());
-            QMetaObject::invokeMethod(this, [this, err]() {
+            QMetaObject::invokeMethod(this, [this, gen, err]() {
+                if (gen != load_gen_) return;
                 setBusy(false);
                 log_view_->appendPlainText("[ERROR] " + err);
                 QMessageBox::critical(this, "Data Load Error", err);

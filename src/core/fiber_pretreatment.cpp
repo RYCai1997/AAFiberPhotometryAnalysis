@@ -538,6 +538,10 @@ std::optional<BleachingFitResult> RwdFitCache::get(const std::string& key) const
 
 void RwdFitCache::put(const std::string& key, const BleachingFitResult& result) {
     std::lock_guard<std::mutex> lk(mu_);
+    // Cap fit cache size to prevent unbounded memory/session-file bloat across repeated runs
+    if (store_.size() >= 12 && !store_.count(key)) {
+        store_.erase(store_.begin());
+    }
     store_[key] = result;
 }
 
@@ -817,42 +821,64 @@ void save_session_binary(const std::filesystem::path& session_file, const Sessio
     hdr["saved_fits"] = jfits;
 
     std::string hdr_str = hdr.dump();
-    std::string bin;
     const size_t n = state.recording.time_ms.size();
-    bin.reserve(hdr_str.size() + (1 + state.recording.columns.size()) * n * sizeof(double) + 4096);
 
-    auto append_raw = [&](const void* p, size_t sz) {
-        bin.append(reinterpret_cast<const char*>(p), sz);
-    };
-    append_raw("AAFPA001", 8);
-    uint64_t hlen = hdr_str.size(); append_raw(&hlen, sizeof(hlen));
-    append_raw(hdr_str.data(), hdr_str.size());
+    // Stream directly to temporary file (atomic rename) instead of allocating a huge contiguous RAM buffer!
+    if (!session_file.parent_path().empty()) std::filesystem::create_directories(session_file.parent_path());
+    auto tmp = session_file;
+    tmp += ".tmp_aafpa";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot open session cache file for writing: " + tmp.string());
+        auto write_raw = [&](const void* p, size_t sz) {
+            if (sz > 0) out.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(sz));
+        };
 
-    uint64_t ns = n; append_raw(&ns, sizeof(ns));
-    if (n > 0) append_raw(state.recording.time_ms.data(), n * sizeof(double));
+        write_raw("AAFPA001", 8);
+        uint64_t hlen = hdr_str.size(); write_raw(&hlen, sizeof(hlen));
+        write_raw(hdr_str.data(), hdr_str.size());
 
-    uint32_t ncols = static_cast<uint32_t>(state.recording.columns.size());
-    append_raw(&ncols, sizeof(ncols));
-    for (const auto& [cname, vec] : state.recording.columns) {
-        uint32_t clen = static_cast<uint32_t>(cname.size());
-        append_raw(&clen, sizeof(clen));
-        append_raw(cname.data(), clen);
-        if (vec.size() == n) append_raw(vec.data(), n * sizeof(double));
-        else { std::vector<double> pad(n, kNaN); append_raw(pad.data(), n * sizeof(double)); }
+        uint64_t ns = n; write_raw(&ns, sizeof(ns));
+        if (n > 0) write_raw(state.recording.time_ms.data(), n * sizeof(double));
+
+        uint32_t ncols = static_cast<uint32_t>(state.recording.columns.size());
+        write_raw(&ncols, sizeof(ncols));
+        std::vector<double> pad_buf;
+        for (const auto& [cname, vec] : state.recording.columns) {
+            uint32_t clen = static_cast<uint32_t>(cname.size());
+            write_raw(&clen, sizeof(clen));
+            write_raw(cname.data(), clen);
+            if (vec.size() == n) write_raw(vec.data(), n * sizeof(double));
+            else {
+                if (pad_buf.size() != n) pad_buf.assign(n, kNaN);
+                write_raw(pad_buf.data(), n * sizeof(double));
+            }
+        }
+
+        uint32_t nfits = static_cast<uint32_t>(state.saved_fits.size());
+        write_raw(&nfits, sizeof(nfits));
+        for (const auto& [wl, fr] : state.saved_fits) {
+            uint32_t wlen = static_cast<uint32_t>(wl.size());
+            write_raw(&wlen, sizeof(wlen));
+            write_raw(wl.data(), wlen);
+            uint64_t flen = fr.fitted_curve.size();
+            write_raw(&flen, sizeof(flen));
+            if (flen > 0) write_raw(fr.fitted_curve.data(), flen * sizeof(double));
+        }
+
+        if (!out.good()) throw std::runtime_error("Failed writing session cache file: " + tmp.string());
     }
-
-    uint32_t nfits = static_cast<uint32_t>(state.saved_fits.size());
-    append_raw(&nfits, sizeof(nfits));
-    for (const auto& [wl, fr] : state.saved_fits) {
-        uint32_t wlen = static_cast<uint32_t>(wl.size());
-        append_raw(&wlen, sizeof(wlen));
-        append_raw(wl.data(), wlen);
-        uint64_t flen = fr.fitted_curve.size();
-        append_raw(&flen, sizeof(flen));
-        if (flen > 0) append_raw(fr.fitted_curve.data(), flen * sizeof(double));
+    std::error_code ec;
+    std::filesystem::rename(tmp, session_file, ec);
+    if (ec) {
+        std::filesystem::remove(session_file, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, session_file, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            throw std::runtime_error("Failed finalizing session cache file: " + session_file.string());
+        }
     }
-
-    write_binary_atomic(session_file, bin);
 }
 
 std::optional<SessionState> load_session_binary(const std::filesystem::path& session_file, const std::string& expected_fingerprint) {

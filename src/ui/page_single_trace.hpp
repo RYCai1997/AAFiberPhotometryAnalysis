@@ -31,6 +31,7 @@ class PageSingleTrace : public QWidget {
 public:
     explicit PageSingleTrace(QWidget* parent = nullptr);
     void setSession(const SessionState& st);
+    void clearSession();
     void setWorkingMarkers(const std::vector<RwdMarker>& markers);
     void setDarkMode(bool dark);
 
@@ -113,6 +114,8 @@ private:
     std::map<std::string, double> fit_smoothing_s_;
 
     std::atomic<bool> cancel_flag_{false};
+    uint64_t async_gen_ = 0;
+    bool suppress_next_persist_ = false;
     bool dark_mode_ = false;
     bool updating_ui_ = false;
     bool syncing_x_footer_ = false;

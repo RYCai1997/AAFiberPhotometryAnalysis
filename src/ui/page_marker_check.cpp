@@ -374,7 +374,17 @@ void PageMarkerCheck::setDarkMode(bool dark) {
     plot_view_->setDarkMode(dark);
 }
 
+void PageMarkerCheck::clearSession() {
+    recording_.reset();
+    working_markers_.clear();
+    displayed_to_working_idx_.clear();
+    marker_tbl_->setRowCount(0);
+    plot_view_->canvas()->setPanels({});
+    inj_detect_btn_->setEnabled(false);
+}
+
 void PageMarkerCheck::setSession(const SessionState& st) {
+    clearSession();
     recording_ = st.recording;
     working_markers_ = st.working_markers;
     inj_detect_btn_->setEnabled(true);

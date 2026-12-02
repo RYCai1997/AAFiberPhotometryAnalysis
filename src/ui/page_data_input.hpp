@@ -50,6 +50,7 @@ private:
     ScrollablePlotView* plot_view_ = nullptr;
 
     std::atomic<bool> cancel_flag_{false};
+    uint64_t load_gen_ = 0;
     std::filesystem::path current_db_path_;
 };
 

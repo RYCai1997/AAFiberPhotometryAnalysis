@@ -745,14 +745,18 @@ double SciPlotCanvas::dataToScreenX(int p, double dx) const {
 
 void SciPlotCanvas::paintEvent(QPaintEvent*) {
     QPainter painter(this);
-    auto scaled = panels_;
-    if (std::abs(line_width_scale_ - 1.0) > 1e-3)
-        for (auto& p : scaled) for (auto& s : p.series) s.line_width *= line_width_scale_;
+    const std::vector<PlotPanelSpec>* draw_panels = &panels_;
+    std::vector<PlotPanelSpec> scaled_storage;
+    if (std::abs(line_width_scale_ - 1.0) > 1e-3) {
+        scaled_storage = panels_;
+        for (auto& p : scaled_storage) for (auto& s : p.series) s.line_width *= line_width_scale_;
+        draw_panels = &scaled_storage;
+    }
 
     if (fixed_figure_mode_) {
         painter.save();
         painter.scale(fig_zoom_, fig_zoom_);
-        render_plot_panels(painter, QRectF(0, 0, fixed_fig_w_, fixed_fig_h_), scaled, style_, &panel_rects_);
+        render_plot_panels(painter, QRectF(0, 0, fixed_fig_w_, fixed_fig_h_), *draw_panels, style_, &panel_rects_);
         painter.restore();
 
         // Crisp subtle frame around the fixed-size figure canvas
@@ -778,7 +782,7 @@ void SciPlotCanvas::paintEvent(QPaintEvent*) {
         return;
     }
 
-    render_plot_panels(painter, rect(), scaled, style_, &panel_rects_);
+    render_plot_panels(painter, rect(), *draw_panels, style_, &panel_rects_);
 
     if ((drag_mode_ == DragMode::BoxZoom || drag_mode_ == DragMode::MarkerBoxSelect) &&
         drag_panel_ >= 0 && drag_panel_ < static_cast<int>(panel_rects_.size())) {

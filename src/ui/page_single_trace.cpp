@@ -1053,10 +1053,12 @@ void PageSingleTrace::setDarkMode(bool dark) {
     if (plot_view_) plot_view_->setDarkMode(dark);
 }
 
-void PageSingleTrace::setSession(const SessionState& st) {
-    updating_ui_ = true;
-    recording_ = st.recording;
-    working_markers_ = st.working_markers;
+void PageSingleTrace::clearSession() {
+    ++async_gen_;
+    cancel_flag_.store(true);
+    setFitBusy(false);
+    recording_.reset();
+    working_markers_.clear();
     processed_.reset();
     normalized_.reset();
     event_result_.reset();
@@ -1066,6 +1068,14 @@ void PageSingleTrace::setSession(const SessionState& st) {
     motion_applied_ = false;
     show_offset_f0_guides_ = false;
     auto_offset_f0_.clear();
+    if (plot_view_) plot_view_->canvas()->setPanels({});
+}
+
+void PageSingleTrace::setSession(const SessionState& st) {
+    updating_ui_ = true;
+    clearSession();
+    recording_ = st.recording;
+    working_markers_ = st.working_markers;
     if (reset_raw_btn_) reset_raw_btn_->setEnabled(true);
 
     fit_models_.clear();
@@ -1129,6 +1139,8 @@ void PageSingleTrace::setSession(const SessionState& st) {
                      : "Loaded recording. Configure parameters and click 'Apply Correction'.");
 
     if (st.has_saved_config) {
+        // Restoring from existing .aafpa cache does not need to immediately rewrite the identical cache file
+        suppress_next_persist_ = st.loaded_from_binary_cache;
         applyCorrection();
     } else {
         refreshPlotsForCurrentTab(false);
@@ -1345,6 +1357,7 @@ void PageSingleTrace::applyBleachingCorrection() {
     }
 
     cancel_flag_.store(false);
+    const uint64_t gen = ++async_gen_;
     setFitBusy(true);
     appendStatus("Applying bleaching correction to 410/470/560 channels...");
 
@@ -1352,7 +1365,11 @@ void PageSingleTrace::applyBleachingCorrection() {
     auto markers_copy = working_markers_;
 
     auto* watcher = new QFutureWatcher<RwdProcessedData>(this);
-    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher]() {
+    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher, gen]() {
+        if (gen != async_gen_) {
+            watcher->deleteLater();
+            return;
+        }
         setFitBusy(false);
         try {
             processed_ = watcher->result();
@@ -1370,7 +1387,6 @@ void PageSingleTrace::applyBleachingCorrection() {
             populateSignalSelector();
             populateMarkerSelectors();
             refreshPlotsForCurrentTab(false);
-            emitSessionChanged();
         } catch (const std::exception& e) {
             appendStatus(QString("ERROR: %1").arg(e.what()));
             QMessageBox::critical(this, "Bleaching Correction Failed", e.what());
@@ -1430,7 +1446,6 @@ void PageSingleTrace::applyValidRange() {
         event_result_.reset();
         populateMarkerSelectors();
         refreshPlotsForCurrentTab(false);
-        emitSessionChanged();
     }
 }
 
@@ -1517,7 +1532,6 @@ void PageSingleTrace::resetToRawData() {
                      .arg(ch_combo_->currentText())
                      .arg(t0, 0, 'f', 2)
                      .arg(t1, 0, 'f', 2));
-    emitSessionChanged();
 }
 
 void PageSingleTrace::onRangeUnitChanged() {
@@ -1703,6 +1717,7 @@ void PageSingleTrace::applyCorrection() {
     }
 
     cancel_flag_.store(false);
+    const uint64_t gen = ++async_gen_;
     setFitBusy(true);
     appendStatus(QString("Running bleaching fit & %1 correction...").arg(QString::fromStdString(cfg.combine_mode)));
 
@@ -1710,7 +1725,11 @@ void PageSingleTrace::applyCorrection() {
     auto markers_copy = working_markers_;
 
     auto* watcher = new QFutureWatcher<RwdProcessedData>(this);
-    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher]() {
+    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher, gen]() {
+        if (gen != async_gen_) {
+            watcher->deleteLater();
+            return;
+        }
         setFitBusy(false);
         try {
             processed_ = watcher->result();
@@ -1758,7 +1777,11 @@ void PageSingleTrace::applyCorrection() {
             }
 
             refreshPlotsForCurrentTab(false);
-            emitSessionChanged();
+            if (suppress_next_persist_) {
+                suppress_next_persist_ = false;
+            } else {
+                emitSessionChanged();
+            }
         } catch (const std::exception& e) {
             appendStatus(QString("ERROR: %1").arg(e.what()));
             QMessageBox::critical(this, "Correction Failed", e.what());
@@ -1781,7 +1804,6 @@ void PageSingleTrace::onHeatmapStyleChanged() {
     if (event_result_) {
         refreshPlotsForCurrentTab(true);
     }
-    emitSessionChanged();
 }
 
 void PageSingleTrace::calculateNormalization() {
@@ -1798,7 +1820,6 @@ void PageSingleTrace::calculateNormalization() {
                 .arg(normalized_->analysis_dff_base_mean, 0, 'f', 3)
                 .arg(normalized_->analysis_dff_base_sd, 0, 'f', 3));
         refreshPlotsForCurrentTab(false);
-        emitSessionChanged();
     } catch (const std::exception& e) {
         QMessageBox::warning(this, "Normalization Error", e.what());
     }

@@ -23,6 +23,7 @@ class PageMarkerCheck : public QWidget {
 public:
     explicit PageMarkerCheck(QWidget* parent = nullptr);
     void setSession(const SessionState& st);
+    void clearSession();
     void setDarkMode(bool dark);
 
 signals:

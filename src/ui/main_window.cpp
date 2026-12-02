@@ -115,9 +115,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(page_data_input_, &PageDataInput::goToSingleTrace, this, [this]() { selectPage(2); });
 
     connect(page_marker_check_, &PageMarkerCheck::markersUpdated, this, &MainWindow::onMarkersUpdated);
-    connect(page_marker_check_, &PageMarkerCheck::goToSingleTrace, this, [this]() { selectPage(2); });
+    connect(page_marker_check_, &PageMarkerCheck::goToSingleTrace, this, [this]() {
+        if (markers_dirty_) {
+            markers_dirty_ = false;
+            schedulePersistSessionBinary();
+        }
+        selectPage(2);
+    });
 
     connect(page_single_trace_, &PageSingleTrace::sessionStateChanged, this, &MainWindow::onSessionStateChanged);
+
+    // Debounced, strictly serialized .aafpa persistence (prevents concurrent multi-100MB snapshots & .tmp file races!)
+    save_debounce_timer_ = new QTimer(this);
+    save_debounce_timer_->setSingleShot(true);
+    save_debounce_timer_->setInterval(400);
+    connect(save_debounce_timer_, &QTimer::timeout, this, [this]() { runSerializedSessionSave(); });
 
     // Restore persisted theme preference
     QSettings settings("YulongLiLab", "AAFiberPhotometryAnalysisv1.0");
@@ -279,9 +291,17 @@ void MainWindow::applyThemeToAll(ThemeMode mode) {
 }
 
 void MainWindow::onSessionLoaded(const SessionState& st) {
+    // Explicitly free old recording buffers across all pages BEFORE attaching the new recording!
+    save_debounce_timer_->stop();
+    save_pending_ = false;
+    markers_dirty_ = false;
+    page_marker_check_->clearSession();
+    page_single_trace_->clearSession();
+    current_session_.reset();
+
     current_session_ = st;
-    page_marker_check_->setSession(st);
-    page_single_trace_->setSession(st);
+    page_marker_check_->setSession(*current_session_);
+    page_single_trace_->setSession(*current_session_);
 
     session_status_lbl_->setText(
         QString("Active: %1\n%2 | %3 markers")
@@ -298,7 +318,7 @@ void MainWindow::onSessionLoaded(const SessionState& st) {
 
     // If freshly loaded from raw data (no binary cache yet), write initial binary cache non-destructively!
     if (!st.loaded_from_binary_cache) {
-        persistSessionBinaryAsync();
+        schedulePersistSessionBinary();
     }
 }
 
@@ -312,26 +332,49 @@ void MainWindow::onMarkersUpdated(const std::vector<RwdMarker>& markers) {
             .arg(QString::fromStdString(current_session_->recording.folder.filename().string()))
             .arg(QString::fromStdString(current_session_->recording.source_type))
             .arg(markers.size()));
-    persistSessionBinaryAsync();
+    // Mark dirty in memory only; persist to .aafpa when user clicks milestone button (e.g. '3. Single Trace Analysis ->')
+    markers_dirty_ = true;
 }
 
 void MainWindow::onSessionStateChanged(const SessionState& st) {
     current_session_ = st;
-    persistSessionBinaryAsync();
+    schedulePersistSessionBinary();
 }
 
-void MainWindow::persistSessionBinaryAsync() {
+void MainWindow::schedulePersistSessionBinary() {
     if (!current_session_ || current_session_->recording.folder.empty()) return;
+    if (save_in_flight_) {
+        save_pending_ = true;
+        return;
+    }
+    save_debounce_timer_->start();
+}
+
+void MainWindow::runSerializedSessionSave() {
+    if (!current_session_ || current_session_->recording.folder.empty()) return;
+    if (save_in_flight_) {
+        save_pending_ = true;
+        return;
+    }
+    save_in_flight_ = true;
+    save_pending_ = false;
     auto analysis_dir = get_analysis_directory(current_session_->recording.folder);
     auto target = analysis_dir / kSessionBinaryFilename;
     SessionState snapshot = *current_session_;
-    (void)QtConcurrent::run([analysis_dir, target, snapshot]() {
+    (void)QtConcurrent::run([this, analysis_dir, target, snapshot = std::move(snapshot)]() {
         try {
             std::filesystem::create_directories(analysis_dir);
             save_session_binary(target, snapshot);
         } catch (...) {
             // Non-fatal if recording folder is read-only
         }
+        QMetaObject::invokeMethod(this, [this]() {
+            save_in_flight_ = false;
+            if (save_pending_) {
+                save_pending_ = false;
+                save_debounce_timer_->start();
+            }
+        }, Qt::QueuedConnection);
     });
 }
 
