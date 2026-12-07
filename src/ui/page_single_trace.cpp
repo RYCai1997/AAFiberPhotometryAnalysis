@@ -552,18 +552,29 @@ QWidget* PageSingleTrace::buildFitTab() {
     bf_form->addRow(excl_markers_chk_);
 
     auto* ex_row = new QHBoxLayout();
+    ex_row->setSpacing(4);
     excl_before_spin_ = new QDoubleSpinBox(wl_grp);
-    excl_before_spin_->setRange(0.0, 3600.0);
+    excl_before_spin_->setRange(0.0, 1e9);
+    excl_before_spin_->setDecimals(2);
     excl_before_spin_->setValue(5.0);
-    excl_before_spin_->setSuffix(" s");
     excl_after_spin_ = new QDoubleSpinBox(wl_grp);
-    excl_after_spin_->setRange(0.0, 3600.0);
+    excl_after_spin_->setRange(0.0, 1e9);
+    excl_after_spin_->setDecimals(2);
     excl_after_spin_->setValue(60.0);
-    excl_after_spin_->setSuffix(" s");
+    excl_unit_combo_ = new QComboBox(wl_grp);
+    excl_unit_combo_->addItems({"s", "min"});
+    excl_unit_combo_->setFixedWidth(54);
+    connect(excl_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (updating_ui_) return;
+        double factor = (excl_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
+        excl_before_spin_->setValue(excl_before_spin_->value() * factor);
+        excl_after_spin_->setValue(excl_after_spin_->value() * factor);
+    });
     ex_row->addWidget(new QLabel("Pre:", wl_grp));
     ex_row->addWidget(excl_before_spin_, 1);
     ex_row->addWidget(new QLabel("Post:", wl_grp));
     ex_row->addWidget(excl_after_spin_, 1);
+    ex_row->addWidget(excl_unit_combo_);
     bf_form->addRow("Exclude Win:", ex_row);
     wlv->addLayout(bf_form);
 
@@ -581,11 +592,11 @@ QWidget* PageSingleTrace::buildFitTab() {
     auto* rng_row = new QHBoxLayout();
     rng_row->setSpacing(5);
     range_start_spin_ = new QDoubleSpinBox(rng_grp);
-    range_start_spin_->setRange(0.0, 99999.0);
+    range_start_spin_->setRange(0.0, 1e9);
     range_start_spin_->setDecimals(2);
     range_start_spin_->setMinimumWidth(72);
     range_end_spin_ = new QDoubleSpinBox(rng_grp);
-    range_end_spin_->setRange(0.0, 99999.0);
+    range_end_spin_->setRange(0.0, 1e9);
     range_end_spin_->setDecimals(2);
     range_end_spin_->setMinimumWidth(72);
     range_unit_combo_ = new QComboBox(rng_grp);
@@ -700,33 +711,55 @@ QWidget* PageSingleTrace::buildTraceTab() {
     nf->setSpacing(6);
 
     base_mode_combo_ = new QComboBox(norm_grp);
-    base_mode_combo_->addItem("Manual Time Range (min)", "manual");
+    base_mode_combo_->addItem("Manual Time Range", "manual");
     base_mode_combo_->addItem("Pre-Marker Window", "pre_marker");
     nf->addRow("Baseline Mode:", base_mode_combo_);
 
     auto* br_row = new QHBoxLayout();
+    br_row->setSpacing(4);
     base_start_spin_ = new QDoubleSpinBox(norm_grp);
-    base_start_spin_->setRange(0.0, 100000.0);
+    base_start_spin_->setRange(0.0, 1e9);
     base_start_spin_->setDecimals(3);
     base_start_spin_->setValue(0.0);
     base_end_spin_ = new QDoubleSpinBox(norm_grp);
-    base_end_spin_->setRange(0.0, 100000.0);
+    base_end_spin_->setRange(0.0, 1e9);
     base_end_spin_->setDecimals(3);
     base_end_spin_->setValue(1.0);
+    base_manual_unit_combo_ = new QComboBox(norm_grp);
+    base_manual_unit_combo_->addItems({"min", "s"});
+    base_manual_unit_combo_->setFixedWidth(54);
+    connect(base_manual_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (updating_ui_) return;
+        double factor = (base_manual_unit_combo_->currentText() == "s") ? 60.0 : (1.0 / 60.0);
+        base_start_spin_->setValue(base_start_spin_->value() * factor);
+        base_end_spin_->setValue(base_end_spin_->value() * factor);
+    });
     br_row->addWidget(base_start_spin_, 1);
     br_row->addWidget(new QLabel("to", norm_grp));
     br_row->addWidget(base_end_spin_, 1);
-    nf->addRow("Manual (min):", br_row);
+    br_row->addWidget(base_manual_unit_combo_);
+    nf->addRow("Manual Range:", br_row);
 
     base_marker_combo_ = new QComboBox(norm_grp);
     nf->addRow("Pre-Marker:", base_marker_combo_);
 
+    auto* bp_row = new QHBoxLayout();
+    bp_row->setSpacing(4);
     base_pre_s_spin_ = new QDoubleSpinBox(norm_grp);
-    base_pre_s_spin_->setRange(0.5, 3600.0);
-    base_pre_s_spin_->setDecimals(1);
-    base_pre_s_spin_->setSuffix(" s");
+    base_pre_s_spin_->setRange(0.001, 1e9);
+    base_pre_s_spin_->setDecimals(2);
     base_pre_s_spin_->setValue(60.0);
-    nf->addRow("Pre Duration:", base_pre_s_spin_);
+    base_pre_unit_combo_ = new QComboBox(norm_grp);
+    base_pre_unit_combo_->addItems({"s", "min"});
+    base_pre_unit_combo_->setFixedWidth(54);
+    connect(base_pre_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (updating_ui_) return;
+        double factor = (base_pre_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
+        base_pre_s_spin_->setValue(base_pre_s_spin_->value() * factor);
+    });
+    bp_row->addWidget(base_pre_s_spin_, 1);
+    bp_row->addWidget(base_pre_unit_combo_);
+    nf->addRow("Pre Duration:", bp_row);
 
     zero_ref_combo_ = new QComboBox(norm_grp);
     nf->addRow("Relative Time 0:", zero_ref_combo_);
@@ -735,8 +768,10 @@ QWidget* PageSingleTrace::buildTraceTab() {
         bool pre = (base_mode_combo_->currentData().toString() == "pre_marker");
         base_start_spin_->setEnabled(!pre);
         base_end_spin_->setEnabled(!pre);
+        base_manual_unit_combo_->setEnabled(!pre);
         base_marker_combo_->setEnabled(pre);
         base_pre_s_spin_->setEnabled(pre);
+        base_pre_unit_combo_->setEnabled(pre);
     };
     connect(base_mode_combo_, &QComboBox::currentIndexChanged, this, update_base_visibility);
     update_base_visibility();
@@ -796,25 +831,48 @@ QWidget* PageSingleTrace::buildEventsTab() {
     pf->setSpacing(6);
 
     auto* wrow = new QHBoxLayout();
+    wrow->setSpacing(4);
     ev_pre_spin_ = new QDoubleSpinBox(p_grp);
-    ev_pre_spin_->setRange(0.5, 600.0);
+    ev_pre_spin_->setRange(0.001, 1e9);
+    ev_pre_spin_->setDecimals(2);
     ev_pre_spin_->setValue(5.0);
-    ev_pre_spin_->setSuffix(" s");
     ev_post_spin_ = new QDoubleSpinBox(p_grp);
-    ev_post_spin_->setRange(0.5, 3600.0);
+    ev_post_spin_->setRange(0.001, 1e9);
+    ev_post_spin_->setDecimals(2);
     ev_post_spin_->setValue(30.0);
-    ev_post_spin_->setSuffix(" s");
+    ev_win_unit_combo_ = new QComboBox(p_grp);
+    ev_win_unit_combo_->addItems({"s", "min"});
+    ev_win_unit_combo_->setFixedWidth(54);
+    connect(ev_win_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (updating_ui_) return;
+        double factor = (ev_win_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
+        ev_pre_spin_->setValue(ev_pre_spin_->value() * factor);
+        ev_post_spin_->setValue(ev_post_spin_->value() * factor);
+    });
     wrow->addWidget(new QLabel("Pre:", p_grp));
     wrow->addWidget(ev_pre_spin_, 1);
     wrow->addWidget(new QLabel("Post:", p_grp));
     wrow->addWidget(ev_post_spin_, 1);
+    wrow->addWidget(ev_win_unit_combo_);
     pf->addRow("Window:", wrow);
 
+    auto* eb_row = new QHBoxLayout();
+    eb_row->setSpacing(4);
     ev_base_spin_ = new QDoubleSpinBox(p_grp);
-    ev_base_spin_->setRange(0.5, 600.0);
+    ev_base_spin_->setRange(0.001, 1e9);
+    ev_base_spin_->setDecimals(2);
     ev_base_spin_->setValue(5.0);
-    ev_base_spin_->setSuffix(" s");
-    pf->addRow("Baseline:", ev_base_spin_);
+    ev_base_unit_combo_ = new QComboBox(p_grp);
+    ev_base_unit_combo_->addItems({"s", "min"});
+    ev_base_unit_combo_->setFixedWidth(54);
+    connect(ev_base_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (updating_ui_) return;
+        double factor = (ev_base_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
+        ev_base_spin_->setValue(ev_base_spin_->value() * factor);
+    });
+    eb_row->addWidget(ev_base_spin_, 1);
+    eb_row->addWidget(ev_base_unit_combo_);
+    pf->addRow("Baseline:", eb_row);
 
     ev_zmode_combo_ = new QComboBox(p_grp);
     ev_zmode_combo_->addItem("Mean of Trial Z-scores", "mean_of_trials");
@@ -1059,6 +1117,7 @@ void PageSingleTrace::clearSession() {
     setFitBusy(false);
     recording_.reset();
     working_markers_.clear();
+    full_processed_.reset();
     processed_.reset();
     normalized_.reset();
     event_result_.reset();
@@ -1113,6 +1172,8 @@ void PageSingleTrace::setSession(const SessionState& st) {
     if (st.has_saved_config) {
         applyProcessingConfigToUi(st.processing_config);
         applyNormConfigToUi(st.norm_config);
+        ev_win_unit_combo_->setCurrentText("s");
+        ev_base_unit_combo_->setCurrentText("s");
         ev_pre_spin_->setValue(st.event_pre_s);
         ev_post_spin_->setValue(st.event_post_s);
         ev_base_spin_->setValue(st.event_base_s);
@@ -1127,8 +1188,20 @@ void PageSingleTrace::setSession(const SessionState& st) {
         ev_cmin_spin_->setValue(st.event_heatmap_vmin);
         ev_cmax_spin_->setValue(st.event_heatmap_vmax);
 
+        double rec_t0 = recording_->time_min.empty() ? 0.0 : recording_->time_min.front();
+        double rec_t1 = recording_->time_min.empty() ? 0.0 : recording_->time_min.back();
+        if (st.processing_config.range_start_min > rec_t0 + 1e-4 ||
+            st.processing_config.range_end_min < rec_t1 - 1e-4) {
+            valid_range_applied_ = true;
+            applied_range_start_min_ = st.processing_config.range_start_min;
+            applied_range_end_min_ = st.processing_config.range_end_min;
+        }
+
         if (!st.saved_fits.empty()) {
-            seed_cache_from_session_fits(st.saved_fits, *recording_, st.processing_config, fit_cache_);
+            RwdProcessingConfig full_cfg = st.processing_config;
+            full_cfg.range_start_min = rec_t0;
+            full_cfg.range_end_min = rec_t1;
+            seed_cache_from_session_fits(st.saved_fits, *recording_, full_cfg, fit_cache_);
         }
     }
     updating_ui_ = false;
@@ -1356,6 +1429,15 @@ void PageSingleTrace::applyBleachingCorrection() {
         return;
     }
 
+    // Fit bleaching on the full recording so subsequent Valid Range changes only crop & re-zero
+    // without refitting or altering any bleaching parameters.
+    RwdProcessingConfig full_cfg = cfg;
+    if (!recording_->time_min.empty()) {
+        full_cfg.range_start_min = recording_->time_min.front();
+        full_cfg.range_end_min = recording_->time_min.back();
+    }
+    full_cfg.reference_wavelength = "None";
+
     cancel_flag_.store(false);
     const uint64_t gen = ++async_gen_;
     setFitBusy(true);
@@ -1372,7 +1454,12 @@ void PageSingleTrace::applyBleachingCorrection() {
         }
         setFitBusy(false);
         try {
-            processed_ = watcher->result();
+            full_processed_ = watcher->result();
+            if (valid_range_applied_) {
+                processed_ = crop_processed_data(*full_processed_, applied_range_start_min_, applied_range_end_min_);
+            } else {
+                processed_ = *full_processed_;
+            }
             normalized_.reset();
             event_result_.reset();
             bleaching_applied_ = true;
@@ -1394,8 +1481,8 @@ void PageSingleTrace::applyBleachingCorrection() {
         watcher->deleteLater();
     });
 
-    watcher->setFuture(QtConcurrent::run([this, rec_copy, cfg, markers_copy]() {
-        return process_rwd_data(rec_copy, cfg, markers_copy, &fit_cache_, &cancel_flag_);
+    watcher->setFuture(QtConcurrent::run([this, rec_copy, full_cfg, markers_copy]() {
+        return process_rwd_data(rec_copy, full_cfg, markers_copy, &fit_cache_, &cancel_flag_);
     }));
 }
 
@@ -1425,22 +1512,71 @@ void PageSingleTrace::applyValidRange() {
     applied_range_end_min_ = r_end;
 
     double dur = r_end - r_start;
-    for (auto& [wl, _] : wl_rows_) {
-        fit_regions_min_[wl] = {{0.0, dur}};
-    }
-    base_start_spin_->setValue(0.0);
-    base_end_spin_->setValue(std::min(dur, 1.0));
+    // Only crop & re-zero displayed/analyzed traces — NEVER overwrite fit_regions_min_ or refit bleaching/motion!
+    if (full_processed_) {
+        try {
+            processed_ = crop_processed_data(*full_processed_, r_start, r_end);
+        } catch (const std::exception& e) {
+            QMessageBox::warning(this, "Valid Range Error", e.what());
+            return;
+        }
+        event_result_.reset();
 
-    appendStatus(QString("Applied Valid Range: %1 - %2 min (displaying 0.00 - %3 min, %4 samples).")
-                     .arg(r_start, 0, 'f', 2)
-                     .arg(r_end, 0, 'f', 2)
-                     .arg(dur, 0, 'f', 2)
-                     .arg(cnt));
-
-    if (bleaching_applied_) {
-        // Re-apply bleaching correction cleanly on the newly cropped valid range!
-        applyBleachingCorrection();
+        if (motion_applied_) {
+            try {
+                auto ncfg = readNormConfigFromUi();
+                if (ncfg.baseline_end_min <= ncfg.baseline_start_min ||
+                    ncfg.baseline_start_min < 0.0 || ncfg.baseline_end_min > dur + 1e-6) {
+                    ncfg.baseline_start_min = 0.0;
+                    ncfg.baseline_end_min = std::min(dur, 1.0);
+                    double bm_scale = (base_manual_unit_combo_->currentText() == "s") ? 60.0 : 1.0;
+                    base_start_spin_->setValue(ncfg.baseline_start_min * bm_scale);
+                    base_end_spin_->setValue(ncfg.baseline_end_min * bm_scale);
+                }
+                normalized_ = calculate_rwd_normalization(*processed_, ncfg);
+                norm_summary_lbl_->setText(
+                    QString("Baseline F0=%1, dF/F0 SD=%2%")
+                        .arg(normalized_->analysis_f0_mean, 0, 'f', 3)
+                        .arg(normalized_->analysis_dff_base_sd, 0, 'f', 3));
+            } catch (const std::exception& ne) {
+                normalized_.reset();
+                norm_summary_lbl_->setText(QString("Normalization note: %1").arg(ne.what()));
+            }
+            appendStatus(QString("Applied Valid Range (crop only, fit & motion parameters preserved): %1 - %2 min (displaying 0.00 - %3 min, %4 samples).")
+                             .arg(r_start, 0, 'f', 2)
+                             .arg(r_end, 0, 'f', 2)
+                             .arg(dur, 0, 'f', 2)
+                             .arg(cnt));
+            populateMarkerSelectors();
+            refreshPlotsForCurrentTab(false);
+            emitSessionChanged();
+        } else {
+            normalized_.reset();
+            double bm_scale = (base_manual_unit_combo_->currentText() == "s") ? 60.0 : 1.0;
+            double bs_min = base_start_spin_->value() / bm_scale;
+            double be_min = base_end_spin_->value() / bm_scale;
+            if (be_min <= bs_min || bs_min < 0.0 || be_min > dur + 1e-6) {
+                base_start_spin_->setValue(0.0);
+                base_end_spin_->setValue(std::min(dur, 1.0) * bm_scale);
+            }
+            appendStatus(QString("Applied Valid Range (crop only, bleaching fit preserved): %1 - %2 min (displaying 0.00 - %3 min, %4 samples).")
+                             .arg(r_start, 0, 'f', 2)
+                             .arg(r_end, 0, 'f', 2)
+                             .arg(dur, 0, 'f', 2)
+                             .arg(cnt));
+            populateMarkerSelectors();
+            refreshPlotsForCurrentTab(false);
+        }
     } else {
+        double bm_scale = (base_manual_unit_combo_->currentText() == "s") ? 60.0 : 1.0;
+        base_start_spin_->setValue(0.0);
+        base_end_spin_->setValue(std::min(dur, 1.0) * bm_scale);
+
+        appendStatus(QString("Applied Valid Range: %1 - %2 min (displaying 0.00 - %3 min, %4 samples).")
+                         .arg(r_start, 0, 'f', 2)
+                         .arg(r_end, 0, 'f', 2)
+                         .arg(dur, 0, 'f', 2)
+                         .arg(cnt));
         processed_.reset();
         normalized_.reset();
         event_result_.reset();
@@ -1478,6 +1614,7 @@ void PageSingleTrace::autoSearchOffsets() {
 void PageSingleTrace::onChannelChanged() {
     if (updating_ui_ || !recording_) return;
     // Clear previous channel's processed state so the plot immediately refreshes to the newly selected channel!
+    full_processed_.reset();
     processed_.reset();
     normalized_.reset();
     event_result_.reset();
@@ -1495,6 +1632,7 @@ void PageSingleTrace::onChannelChanged() {
 
 void PageSingleTrace::resetToRawData() {
     if (!recording_) return;
+    full_processed_.reset();
     processed_.reset();
     normalized_.reset();
     event_result_.reset();
@@ -1517,6 +1655,7 @@ void PageSingleTrace::resetToRawData() {
     range_unit_combo_->setCurrentText("min");
     range_start_spin_->setValue(t0);
     range_end_spin_->setValue(t1);
+    base_manual_unit_combo_->setCurrentText("min");
     base_start_spin_->setValue(0.0);
     base_end_spin_->setValue(std::min(std::max(0.0, t1 - t0), 1.0));
     rebuildChannelControls();
@@ -1551,19 +1690,12 @@ void PageSingleTrace::openFitDialog(const QString& wl) {
     if (cit == recording_->columns.end()) return;
 
     auto cfg = readProcessingConfigFromUi();
-    std::vector<double> t_slice, y_slice;
-    double t0_min = kNaN;
-    for (size_t i = 0; i < recording_->time_min.size(); ++i) {
-        double tm = recording_->time_min[i];
-        if (tm >= cfg.range_start_min && tm <= cfg.range_end_min) {
-            if (!std::isfinite(t0_min)) t0_min = tm;
-            // Re-zero valid range time from 0!
-            t_slice.push_back(tm - t0_min);
-            y_slice.push_back(cit->second[i]);
-        }
-    }
-    if (t_slice.size() < 10) {
-        QMessageBox::warning(this, "Range Too Small", "Valid data range has fewer than 10 samples.");
+    // Always show the full recording in original recording time coordinates so
+    // bleaching fit regions remain invariant to subsequent Valid Range cropping.
+    const std::vector<double>& t_full = recording_->time_min;
+    const std::vector<double>& y_full = cit->second;
+    if (t_full.size() < 10) {
+        QMessageBox::warning(this, "Recording Too Short", "Recording has fewer than 10 samples.");
         return;
     }
 
@@ -1571,13 +1703,13 @@ void PageSingleTrace::openFitDialog(const QString& wl) {
     if (cfg.exclude_marker_windows) {
         for (const auto& m : working_markers_) {
             double dur_min = std::max(0.0, m.duration_s) / 60.0;
-            excl.emplace_back((m.time_min - t0_min) - cfg.exclude_before_s / 60.0,
-                              (m.time_min - t0_min) + dur_min + cfg.exclude_after_s / 60.0);
+            excl.emplace_back(m.time_min - cfg.exclude_before_s / 60.0,
+                              m.time_min + dur_min + cfg.exclude_after_s / 60.0);
         }
     }
 
     BleachingFitDialog dlg(
-        wl, t_slice, y_slice, excl,
+        wl, t_full, y_full, excl,
         cfg.offsets[wls], cfg.fitting_baselines[wls],
         fit_models_[wls], baseline_modes_[wls],
         fit_regions_min_[wls], fit_betas_[wls], fit_smoothing_s_[wls],
@@ -1609,8 +1741,9 @@ RwdProcessingConfig PageSingleTrace::readProcessingConfigFromUi() const {
     cfg.combine_mode = canonical_combine_mode(combine_mode_combo_->currentData().toString().toStdString());
     cfg.bleaching_form = bleach_form_combo_->currentData().toString().toStdString();
     cfg.exclude_marker_windows = excl_markers_chk_->isChecked();
-    cfg.exclude_before_s = excl_before_spin_->value();
-    cfg.exclude_after_s = excl_after_spin_->value();
+    double excl_to_s = (excl_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+    cfg.exclude_before_s = excl_before_spin_->value() * excl_to_s;
+    cfg.exclude_after_s = excl_after_spin_->value() * excl_to_s;
 
     for (const auto& [wl, row] : wl_rows_) {
         cfg.offsets[wl] = row.offset_spin->value();
@@ -1628,11 +1761,13 @@ RwdNormConfig PageSingleTrace::readNormConfigFromUi() const {
     RwdNormConfig cfg;
     if (base_mode_combo_->currentData().toString() == "pre_marker" && base_marker_combo_->count() > 0) {
         double mt = base_marker_combo_->currentData().toDouble();
+        double pre_to_min = (base_pre_unit_combo_->currentText() == "min") ? 1.0 : (1.0 / 60.0);
         cfg.baseline_end_min = mt;
-        cfg.baseline_start_min = mt - base_pre_s_spin_->value() / 60.0;
+        cfg.baseline_start_min = mt - base_pre_s_spin_->value() * pre_to_min;
     } else {
-        cfg.baseline_start_min = base_start_spin_->value();
-        cfg.baseline_end_min = base_end_spin_->value();
+        double bm_to_min = (base_manual_unit_combo_->currentText() == "s") ? (1.0 / 60.0) : 1.0;
+        cfg.baseline_start_min = base_start_spin_->value() * bm_to_min;
+        cfg.baseline_end_min = base_end_spin_->value() * bm_to_min;
     }
     QVariant zv = zero_ref_combo_->currentData();
     if (zv.isValid()) {
@@ -1664,6 +1799,7 @@ void PageSingleTrace::applyProcessingConfigToUi(const RwdProcessingConfig& cfg) 
     if (cmi >= 0) combine_mode_combo_->setCurrentIndex(cmi);
 
     excl_markers_chk_->setChecked(cfg.exclude_marker_windows);
+    excl_unit_combo_->setCurrentText("s");
     excl_before_spin_->setValue(cfg.exclude_before_s);
     excl_after_spin_->setValue(cfg.exclude_after_s);
 
@@ -1685,6 +1821,7 @@ void PageSingleTrace::applyProcessingConfigToUi(const RwdProcessingConfig& cfg) 
 
 void PageSingleTrace::applyNormConfigToUi(const RwdNormConfig& cfg) {
     base_mode_combo_->setCurrentIndex(0);
+    base_manual_unit_combo_->setCurrentText("min");
     base_start_spin_->setValue(cfg.baseline_start_min);
     base_end_spin_->setValue(cfg.baseline_end_min);
     smooth_s_spin_->setValue(cfg.display_smooth_s);
@@ -1716,6 +1853,19 @@ void PageSingleTrace::applyCorrection() {
         return;
     }
 
+    double rec_t0 = recording_->time_min.empty() ? 0.0 : recording_->time_min.front();
+    double rec_t1 = recording_->time_min.empty() ? 0.0 : recording_->time_min.back();
+    const double crop_start = valid_range_applied_ ? applied_range_start_min_ : cfg.range_start_min;
+    const double crop_end = valid_range_applied_ ? applied_range_end_min_ : cfg.range_end_min;
+    const bool do_crop = valid_range_applied_ || (crop_start > rec_t0 + 1e-4 || crop_end < rec_t1 - 1e-4);
+
+    // Run bleaching fit (or reuse cached fit) on the full recording, then apply motion
+    // correction (fitted on valid range if cropped) across the full recording, and crop for display.
+    RwdProcessingConfig full_cfg = cfg;
+    full_cfg.range_start_min = rec_t0;
+    full_cfg.range_end_min = rec_t1;
+    full_cfg.reference_wavelength = "None";
+
     cancel_flag_.store(false);
     const uint64_t gen = ++async_gen_;
     setFitBusy(true);
@@ -1725,14 +1875,22 @@ void PageSingleTrace::applyCorrection() {
     auto markers_copy = working_markers_;
 
     auto* watcher = new QFutureWatcher<RwdProcessedData>(this);
-    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher, gen]() {
+    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher, gen, do_crop, crop_start, crop_end]() {
         if (gen != async_gen_) {
             watcher->deleteLater();
             return;
         }
         setFitBusy(false);
         try {
-            processed_ = watcher->result();
+            full_processed_ = watcher->result();
+            if (do_crop) {
+                valid_range_applied_ = true;
+                applied_range_start_min_ = crop_start;
+                applied_range_end_min_ = crop_end;
+                processed_ = crop_processed_data(*full_processed_, crop_start, crop_end);
+            } else {
+                processed_ = *full_processed_;
+            }
             normalized_.reset();
             event_result_.reset();
             bleaching_applied_ = true;
@@ -1764,8 +1922,9 @@ void PageSingleTrace::applyCorrection() {
                     ncfg.baseline_start_min < 0.0 || ncfg.baseline_end_min > dur_min + 1e-6) {
                     ncfg.baseline_start_min = 0.0;
                     ncfg.baseline_end_min = std::min(dur_min, 1.0);
-                    base_start_spin_->setValue(ncfg.baseline_start_min);
-                    base_end_spin_->setValue(ncfg.baseline_end_min);
+                    double bm_scale = (base_manual_unit_combo_->currentText() == "s") ? 60.0 : 1.0;
+                    base_start_spin_->setValue(ncfg.baseline_start_min * bm_scale);
+                    base_end_spin_->setValue(ncfg.baseline_end_min * bm_scale);
                 }
                 normalized_ = calculate_rwd_normalization(*processed_, ncfg);
                 norm_summary_lbl_->setText(
@@ -1789,8 +1948,17 @@ void PageSingleTrace::applyCorrection() {
         watcher->deleteLater();
     });
 
-    watcher->setFuture(QtConcurrent::run([this, rec_copy, cfg, markers_copy]() {
-        return process_rwd_data(rec_copy, cfg, markers_copy, &fit_cache_, &cancel_flag_);
+    watcher->setFuture(QtConcurrent::run([this, rec_copy, full_cfg, cfg, markers_copy, do_crop, crop_start, crop_end]() {
+        auto full_res = process_rwd_data(rec_copy, full_cfg, markers_copy, &fit_cache_, &cancel_flag_);
+        recompute_motion_correction_in_place(
+            full_res,
+            do_crop ? crop_start : kNaN,
+            do_crop ? crop_end : kNaN,
+            cfg.analysis_wavelength,
+            cfg.reference_wavelength,
+            cfg.combine_mode,
+            &cancel_flag_);
+        return full_res;
     }));
 }
 
@@ -1870,9 +2038,11 @@ void PageSingleTrace::calculateEvents() {
         QMessageBox::warning(this, "No Markers Selected", "Select at least one marker in the list.");
         return;
     }
-    ecfg.pre_seconds = ev_pre_spin_->value();
-    ecfg.post_seconds = ev_post_spin_->value();
-    ecfg.baseline_seconds = ev_base_spin_->value();
+    double win_to_s = (ev_win_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+    double base_to_s = (ev_base_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+    ecfg.pre_seconds = ev_pre_spin_->value() * win_to_s;
+    ecfg.post_seconds = ev_post_spin_->value() * win_to_s;
+    ecfg.baseline_seconds = ev_base_spin_->value() * base_to_s;
     ecfg.pool_baseline_sd = ev_pooled_chk_->isChecked();
     ecfg.average_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
 
@@ -2346,9 +2516,11 @@ SessionState PageSingleTrace::buildCurrentSessionState() const {
     st.has_saved_config = processed_.has_value() || !wl_rows_.empty();
     st.processing_config = readProcessingConfigFromUi();
     st.norm_config = readNormConfigFromUi();
-    st.event_pre_s = ev_pre_spin_->value();
-    st.event_post_s = ev_post_spin_->value();
-    st.event_base_s = ev_base_spin_->value();
+    double win_to_s = (ev_win_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+    double base_to_s = (ev_base_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+    st.event_pre_s = ev_pre_spin_->value() * win_to_s;
+    st.event_post_s = ev_post_spin_->value() * win_to_s;
+    st.event_base_s = ev_base_spin_->value() * base_to_s;
     st.event_pooled_sd = ev_pooled_chk_->isChecked();
     st.event_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
     st.event_heatmap_cmap = ev_cmap_combo_->currentData().toString().toStdString();

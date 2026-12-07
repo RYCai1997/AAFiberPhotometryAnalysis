@@ -386,6 +386,26 @@ RwdProcessedData process_rwd_data(
     RwdFitCache* cache = nullptr,
     const std::atomic<bool>* cancel = nullptr);
 
+// Recompute only the motion-correction combination (None / Ratio / Regression)
+// on already bleaching-corrected traces without modifying bleaching fits.
+// If fit_start_min < fit_end_min are finite, Regression slope/intercept is fitted
+// on samples within [fit_start_min, fit_end_min] and applied across all samples.
+void recompute_motion_correction_in_place(
+    RwdProcessedData& proc,
+    double fit_start_min,
+    double fit_end_min,
+    const std::string& analysis_wavelength,
+    const std::string& reference_wavelength,
+    const std::string& combine_mode,
+    const std::atomic<bool>* cancel = nullptr);
+
+// Crop & re-zero an already processed (bleaching- and/or motion-corrected) dataset
+// to [range_start_min, range_end_min] WITHOUT refitting or changing any fit/correction parameters.
+RwdProcessedData crop_processed_data(
+    const RwdProcessedData& full,
+    double range_start_min,
+    double range_end_min);
+
 RwdNormalizedData calculate_rwd_normalization(
     const RwdProcessedData& proc,
     const RwdNormConfig& cfg);

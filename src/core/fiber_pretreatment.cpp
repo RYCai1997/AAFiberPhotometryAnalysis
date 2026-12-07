@@ -1542,15 +1542,15 @@ RwdProcessedData process_rwd_data(
         std::vector<uint8_t> mask(n, 0);
         auto rit = cfg.fit_regions_min.find(wl);
         if (rit != cfg.fit_regions_min.end() && !rit->second.empty()) {
-            // Fit regions are expressed in valid-range re-zeroed time (0 .. dur); fall back to original if needed
+            // Fit regions are expressed in recording original_time_min; fall back to relative_time_min for legacy configs
             for (const auto& [ra, rb] : rit->second) {
                 double lo = std::min(ra, rb), hi = std::max(ra, rb);
-                for (size_t i = 0; i < n; ++i) if (out.relative_time_min[i] >= lo && out.relative_time_min[i] <= hi) mask[i] = 1;
+                for (size_t i = 0; i < n; ++i) if (out.original_time_min[i] >= lo && out.original_time_min[i] <= hi) mask[i] = 1;
             }
             if (std::none_of(mask.begin(), mask.end(), [](uint8_t v) { return v != 0; })) {
                 for (const auto& [ra, rb] : rit->second) {
                     double lo = std::min(ra, rb), hi = std::max(ra, rb);
-                    for (size_t i = 0; i < n; ++i) if (out.original_time_min[i] >= lo && out.original_time_min[i] <= hi) mask[i] = 1;
+                    for (size_t i = 0; i < n; ++i) if (out.relative_time_min[i] >= lo && out.relative_time_min[i] <= hi) mask[i] = 1;
                 }
             }
         } else mask.assign(n, 1);
@@ -1603,54 +1603,180 @@ RwdProcessedData process_rwd_data(
         out.cache_split_summary = cs.str();
     }
 
-    std::string pri_wl = out.corrected_traces.count(cfg.analysis_wavelength) ? cfg.analysis_wavelength : avail_wls.front();
-    out.applied_config.analysis_wavelength = pri_wl;
-    std::string ref_wl = cfg.reference_wavelength;
-    bool has_ref = (!ref_wl.empty() && ref_wl != "None" && ref_wl != pri_wl && out.corrected_traces.count(ref_wl));
-    if (!has_ref) out.applied_config.reference_wavelength = "None";
+    recompute_motion_correction_in_place(
+        out, kNaN, kNaN,
+        cfg.analysis_wavelength, cfg.reference_wavelength, cfg.combine_mode,
+        cancel);
+    return out;
+}
 
-    const auto& c_pri = out.corrected_traces.at(pri_wl);
-    double f0_pri = out.fit_results.at(pri_wl).effective_baseline;
+void recompute_motion_correction_in_place(
+    RwdProcessedData& proc,
+    double fit_start_min,
+    double fit_end_min,
+    const std::string& analysis_wavelength,
+    const std::string& reference_wavelength,
+    const std::string& combine_mode,
+    const std::atomic<bool>* cancel) {
+    const size_t n = proc.original_time_min.size();
+    if (n == 0 || proc.wavelengths.empty()) {
+        throw std::runtime_error("No processed traces available for motion correction.");
+    }
+
+    const std::string canon_mode = canonical_combine_mode(combine_mode);
+    proc.applied_config.combine_mode = canon_mode;
+
+    std::string pri_wl = proc.corrected_traces.count(analysis_wavelength)
+        ? analysis_wavelength
+        : proc.wavelengths.front();
+    proc.applied_config.analysis_wavelength = pri_wl;
+
+    std::string ref_wl = reference_wavelength;
+    bool has_ref = (!ref_wl.empty() && ref_wl != "None" && ref_wl != pri_wl && proc.corrected_traces.count(ref_wl));
+    proc.applied_config.reference_wavelength = has_ref ? ref_wl : "None";
+    proc.regression_fit = RegressionFitInfo{};
+
+    const auto& c_pri = proc.corrected_traces.at(pri_wl);
+    double f0_pri = proc.fit_results.at(pri_wl).effective_baseline;
 
     if (!has_ref) {
-        out.combined_signal = c_pri;
-        out.analysis_trace = c_pri;
-        out.analysis_f0_declared = f0_pri;
-        out.weight_used = 0.0;
-        out.analysis_label = "MotionCorrected (" + pri_wl + " nm)";
-    } else {
-        const auto& c_ref = out.corrected_traces.at(ref_wl);
-        double f0_ref = out.fit_results.at(ref_wl).effective_baseline;
-        out.combined_signal.assign(n, kNaN);
+        proc.combined_signal = c_pri;
+        proc.analysis_trace = c_pri;
+        proc.analysis_f0_declared = f0_pri;
+        proc.weight_used = 0.0;
+        proc.analysis_label = "MotionCorrected (" + pri_wl + " nm)";
+        return;
+    }
 
-        if (out.applied_config.combine_mode == "Ratio") {
+    const auto& c_ref = proc.corrected_traces.at(ref_wl);
+    double f0_ref = proc.fit_results.at(ref_wl).effective_baseline;
+    proc.combined_signal.assign(n, kNaN);
+
+    const bool use_subrange = (std::isfinite(fit_start_min) && std::isfinite(fit_end_min) && fit_start_min < fit_end_min);
+
+    if (canon_mode == "Ratio") {
+        for (size_t i = 0; i < n; ++i) {
+            bool in_win = !use_subrange || (proc.original_time_min[i] >= fit_start_min && proc.original_time_min[i] <= fit_end_min);
+            if (std::isfinite(c_pri[i]) && std::isfinite(c_ref[i])) {
+                if (std::abs(c_ref[i]) < 1e-12) {
+                    if (in_win) throw std::runtime_error("Reference crossed zero during Ratio mode; use Regression mode.");
+                    continue;
+                }
+                proc.combined_signal[i] = c_pri[i] / c_ref[i];
+            }
+        }
+        proc.analysis_trace = proc.combined_signal;
+        proc.analysis_f0_declared = f0_pri / f0_ref;
+        proc.weight_used = f0_pri / f0_ref;
+        proc.analysis_label = "MotionCorrected (Ratio " + pri_wl + " / " + ref_wl + ")";
+    } else {
+        // Regression (Soft-L1 Robust Linear Motion Fit)
+        std::vector<double> x_fit, y_fit, raw_in_win;
+        const auto raw_it = proc.raw_traces.find(pri_wl);
+        if (use_subrange) {
+            x_fit.reserve(n);
+            y_fit.reserve(n);
             for (size_t i = 0; i < n; ++i) {
-                if (std::isfinite(c_pri[i]) && std::isfinite(c_ref[i])) {
-                    if (std::abs(c_ref[i]) < 1e-12) throw std::runtime_error("Reference crossed zero during Ratio mode; use Regression mode.");
-                    out.combined_signal[i] = c_pri[i] / c_ref[i];
+                if (proc.original_time_min[i] >= fit_start_min && proc.original_time_min[i] <= fit_end_min) {
+                    x_fit.push_back(c_ref[i]);
+                    y_fit.push_back(c_pri[i]);
+                    if (raw_it != proc.raw_traces.end() && i < raw_it->second.size()) {
+                        raw_in_win.push_back(raw_it->second[i]);
+                    }
                 }
             }
-            out.analysis_trace = out.combined_signal;
-            out.analysis_f0_declared = f0_pri / f0_ref;
-            out.weight_used = f0_pri / f0_ref;
-            out.analysis_label = "MotionCorrected (Ratio " + pri_wl + " / " + ref_wl + ")";
-        } else {
-            // Regression (Soft-L1 Robust Linear Motion Fit)
-            auto rfit = robust_linear_fit(c_ref, c_pri, true, -1.0, cancel);
-            if (rfit.n_samples < 50) throw std::runtime_error("At least 50 valid samples required for Regression motion fit.");
-            out.regression_fit = {true, rfit.slope, rfit.intercept, rfit.n_samples, nan_median(out.raw_traces.at(pri_wl))};
-            out.weight_used = rfit.slope;
-            for (size_t i = 0; i < n; ++i) {
-                if (std::isfinite(c_pri[i]) && std::isfinite(c_ref[i]))
-                    out.combined_signal[i] = c_pri[i] - (rfit.slope * c_ref[i] + rfit.intercept) + f0_pri;
-            }
-            out.analysis_trace = out.combined_signal;
-            out.analysis_f0_declared = f0_pri;
-            char lbl[128];
-            std::snprintf(lbl, sizeof(lbl), "MotionCorrected (Regression %s vs %s, slope=%.4f)", pri_wl.c_str(), ref_wl.c_str(), rfit.slope);
-            out.analysis_label = lbl;
         }
+        auto rfit = use_subrange
+            ? robust_linear_fit(x_fit, y_fit, true, -1.0, cancel)
+            : robust_linear_fit(c_ref, c_pri, true, -1.0, cancel);
+        if (rfit.n_samples < 50) throw std::runtime_error("At least 50 valid samples required for Regression motion fit.");
+        double med_raw = use_subrange
+            ? nan_median(raw_in_win)
+            : (raw_it != proc.raw_traces.end() ? nan_median(raw_it->second) : kNaN);
+        proc.regression_fit = {true, rfit.slope, rfit.intercept, rfit.n_samples, med_raw};
+        proc.weight_used = rfit.slope;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(c_pri[i]) && std::isfinite(c_ref[i]))
+                proc.combined_signal[i] = c_pri[i] - (rfit.slope * c_ref[i] + rfit.intercept) + f0_pri;
+        }
+        proc.analysis_trace = proc.combined_signal;
+        proc.analysis_f0_declared = f0_pri;
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "MotionCorrected (Regression %s vs %s, slope=%.4f)", pri_wl.c_str(), ref_wl.c_str(), rfit.slope);
+        proc.analysis_label = lbl;
     }
+}
+
+RwdProcessedData crop_processed_data(
+    const RwdProcessedData& full,
+    double range_start_min,
+    double range_end_min) {
+    if (full.original_time_min.empty()) {
+        throw std::runtime_error("No processed data to crop.");
+    }
+    double r_start = range_start_min, r_end = range_end_min;
+    if (!(std::isfinite(r_start) && std::isfinite(r_end) && r_start < r_end)) {
+        r_start = full.original_time_min.front();
+        r_end = full.original_time_min.back();
+    }
+
+    std::vector<size_t> idx;
+    idx.reserve(full.original_time_min.size());
+    for (size_t i = 0; i < full.original_time_min.size(); ++i) {
+        double tm = full.original_time_min[i];
+        if (tm >= r_start && tm <= r_end) idx.push_back(i);
+    }
+    if (idx.size() < 20) {
+        throw std::runtime_error("Valid data range contains fewer than 20 samples.");
+    }
+
+    const size_t n_full = full.original_time_min.size();
+    const size_t n = idx.size();
+    auto slice_vec = [&](const std::vector<double>& src) -> std::vector<double> {
+        if (src.size() != n_full) return src;
+        std::vector<double> dst(n);
+        for (size_t i = 0; i < n; ++i) dst[i] = src[idx[i]];
+        return dst;
+    };
+
+    RwdProcessedData out;
+    out.applied_config = full.applied_config;
+    out.applied_config.range_start_min = r_start;
+    out.applied_config.range_end_min = r_end;
+    out.sample_rate_hz = full.sample_rate_hz;
+    out.wavelengths = full.wavelengths;
+
+    out.original_time_s = slice_vec(full.original_time_s);
+    out.original_time_min = slice_vec(full.original_time_min);
+    out.relative_time_s.resize(n);
+    out.relative_time_min.resize(n);
+    const double t0_s = out.original_time_s.front();
+    const double t0_min = out.original_time_min.front();
+    out.zero_time_min = t0_min;
+    for (size_t i = 0; i < n; ++i) {
+        out.relative_time_s[i] = out.original_time_s[i] - t0_s;
+        out.relative_time_min[i] = out.original_time_min[i] - t0_min;
+    }
+
+    for (const auto& [wl, v] : full.raw_traces) out.raw_traces[wl] = slice_vec(v);
+    for (const auto& [wl, v] : full.fitted_curves) out.fitted_curves[wl] = slice_vec(v);
+    for (const auto& [wl, v] : full.corrected_traces) out.corrected_traces[wl] = slice_vec(v);
+    for (const auto& [wl, fr] : full.fit_results) {
+        BleachingFitResult fr_copy = fr;
+        if (fr_copy.fitted_curve.size() == n_full) fr_copy.fitted_curve = slice_vec(fr.fitted_curve);
+        out.fit_results[wl] = std::move(fr_copy);
+    }
+
+    out.combined_signal = slice_vec(full.combined_signal);
+    out.analysis_trace = slice_vec(full.analysis_trace);
+    out.analysis_f0_declared = full.analysis_f0_declared;
+    out.weight_used = full.weight_used;
+    out.analysis_label = full.analysis_label;
+    out.regression_fit = full.regression_fit;
+    out.reference_leak = full.reference_leak;
+    out.reference_check = full.reference_check;
+    out.warnings = full.warnings;
+    out.cache_split_summary = full.cache_split_summary;
     return out;
 }
 

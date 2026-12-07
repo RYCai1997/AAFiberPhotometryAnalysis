@@ -506,6 +506,85 @@ void test_multi_source_fiber_batch(const fs::path& tmp) {
     }
 }
 
+void test_valid_range_crop_preserves_fit_and_motion(const fs::path& tmp) {
+    fs::path dir = tmp / "ValidRangeCropTest";
+    create_synthetic_rwd_folder(dir);
+    auto st = aaplot::load_recording_session_auto(dir, true);
+
+    aaplot::RwdProcessingConfig cfg;
+    cfg.source_channel = "CH1";
+    cfg.range_start_min = st.recording.time_min.front();
+    cfg.range_end_min = st.recording.time_min.back();
+    cfg.analysis_wavelength = "470";
+    cfg.reference_wavelength = "410";
+    cfg.combine_mode = "Regression";
+    cfg.bleaching_form = "additive";
+    cfg.offsets["410"] = 10.0;
+    cfg.offsets["470"] = 20.0;
+    cfg.fitting_baselines["410"] = 110.0;
+    cfg.fitting_baselines["470"] = 220.0;
+    // Deliberately choose non-default fit model & custom fit region
+    cfg.fit_models["410"] = "linear";
+    cfg.fit_models["470"] = "single_exponential";
+    cfg.baseline_modes["410"] = "fit_constant";
+    cfg.baseline_modes["470"] = "fit_constant";
+    cfg.fit_regions_min["410"] = {{0.0, 1.2}, {2.2, 3.0}};
+    cfg.fit_regions_min["470"] = {{0.0, 1.2}, {2.2, 3.0}};
+
+    aaplot::RwdFitCache cache;
+    auto full = aaplot::process_rwd_data(st.recording, cfg, st.working_markers, &cache);
+    const double orig_slope = full.regression_fit.slope;
+    const double orig_intercept = full.regression_fit.intercept;
+    const std::string orig_model_470 = full.fit_results.at("470").model;
+    const double orig_tau1_470 = full.fit_results.at("470").tau1;
+    const std::string orig_model_410 = full.fit_results.at("410").model;
+
+    // Crop to [0.5, 2.5] min AFTER fitting & motion correction
+    auto cropped = aaplot::crop_processed_data(full, 0.5, 2.5);
+    expect(cropped.relative_time_min.size() > 100 && cropped.relative_time_min.size() < full.relative_time_min.size(),
+           "crop_processed_data reduces sample count cleanly");
+    expect(std::abs(cropped.relative_time_min.front()) < 1e-12,
+           "crop_processed_data re-zeros relative_time_min to 0.0");
+    expect(std::abs(cropped.zero_time_min - 0.5) < 0.01,
+           "crop_processed_data sets zero_time_min near crop start");
+    expect(cropped.fit_results.at("470").model == orig_model_470 &&
+           std::abs(cropped.fit_results.at("470").tau1 - orig_tau1_470) < 1e-12,
+           "crop_processed_data preserves custom 470 bleaching fit model & parameters");
+    expect(cropped.fit_results.at("410").model == orig_model_410,
+           "crop_processed_data preserves custom 410 bleaching fit model");
+    expect(cropped.regression_fit.active &&
+           std::abs(cropped.regression_fit.slope - orig_slope) < 1e-12 &&
+           std::abs(cropped.regression_fit.intercept - orig_intercept) < 1e-12,
+           "crop_processed_data preserves motion correction regression slope & intercept");
+
+    // Verify trace values match the exact slice of full (zero refitting!)
+    size_t start_idx = 0;
+    while (start_idx < full.original_time_min.size() && full.original_time_min[start_idx] < 0.5) ++start_idx;
+    double max_fit_diff = 0.0, max_corr_diff = 0.0, max_ana_diff = 0.0;
+    for (size_t i = 0; i < cropped.original_time_min.size(); ++i) {
+        max_fit_diff = std::max(max_fit_diff, std::abs(cropped.fitted_curves.at("470")[i] - full.fitted_curves.at("470")[start_idx + i]));
+        max_corr_diff = std::max(max_corr_diff, std::abs(cropped.corrected_traces.at("470")[i] - full.corrected_traces.at("470")[start_idx + i]));
+        max_ana_diff = std::max(max_ana_diff, std::abs(cropped.analysis_trace[i] - full.analysis_trace[start_idx + i]));
+    }
+    expect(max_fit_diff < 1e-12 && max_corr_diff < 1e-12 && max_ana_diff < 1e-12,
+           "crop_processed_data slices fitted, corrected, and motion-corrected traces bit-for-bit identically");
+
+    // Widen back to [0.2, 2.8] min from full without refitting
+    auto widened = aaplot::crop_processed_data(full, 0.2, 2.8);
+    expect(widened.original_time_min.size() > cropped.original_time_min.size() &&
+           std::abs(widened.regression_fit.slope - orig_slope) < 1e-12,
+           "Widening valid range from full_processed preserves all fit & motion parameters");
+
+    // Verify recompute_motion_correction_in_place leaves bleaching fits untouched
+    auto saved_fit_470 = full.fitted_curves.at("470");
+    auto saved_corr_470 = full.corrected_traces.at("470");
+    aaplot::recompute_motion_correction_in_place(full, 0.5, 2.5, "470", "410", "Ratio");
+    expect(full.applied_config.combine_mode == "Ratio" && !full.regression_fit.active,
+           "recompute_motion_correction_in_place switches to Ratio cleanly");
+    expect(full.fitted_curves.at("470") == saved_fit_470 && full.corrected_traces.at("470") == saved_corr_470,
+           "recompute_motion_correction_in_place leaves bleaching fitted & corrected traces completely untouched");
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -517,6 +596,7 @@ int main(int argc, char* argv[]) {
 
     try {
         test_rwd_pipeline_and_binary_cache(tmp);
+        test_valid_range_crop_preserves_fit_and_motion(tmp);
         test_inper_direct_in_memory_load(tmp);
         test_multi_source_fiber_batch(tmp);
     } catch (const std::exception& e) {

@@ -101,6 +101,7 @@ private:
     // State
     std::optional<RwdRecording> recording_;
     std::vector<RwdMarker> working_markers_;
+    std::optional<RwdProcessedData> full_processed_;
     std::optional<RwdProcessedData> processed_;
     std::optional<RwdNormalizedData> normalized_;
     std::optional<RwdEventAnalysisResult> event_result_;
@@ -149,6 +150,7 @@ private:
     QCheckBox* excl_markers_chk_ = nullptr;
     QDoubleSpinBox* excl_before_spin_ = nullptr;
     QDoubleSpinBox* excl_after_spin_ = nullptr;
+    QComboBox* excl_unit_combo_ = nullptr;
 
     QPushButton* apply_bleach_btn_ = nullptr;
     QPushButton* apply_btn_ = nullptr;
@@ -167,8 +169,10 @@ private:
     QComboBox* base_mode_combo_ = nullptr;
     QDoubleSpinBox* base_start_spin_ = nullptr;
     QDoubleSpinBox* base_end_spin_ = nullptr;
+    QComboBox* base_manual_unit_combo_ = nullptr;
     QComboBox* base_marker_combo_ = nullptr;
     QDoubleSpinBox* base_pre_s_spin_ = nullptr;
+    QComboBox* base_pre_unit_combo_ = nullptr;
     QComboBox* zero_ref_combo_ = nullptr;
     QPushButton* calc_norm_btn_ = nullptr;
     QLabel* norm_summary_lbl_ = nullptr;
@@ -179,7 +183,9 @@ private:
     QListWidget* ev_marker_list_ = nullptr;
     QDoubleSpinBox* ev_pre_spin_ = nullptr;
     QDoubleSpinBox* ev_post_spin_ = nullptr;
+    QComboBox* ev_win_unit_combo_ = nullptr;
     QDoubleSpinBox* ev_base_spin_ = nullptr;
+    QComboBox* ev_base_unit_combo_ = nullptr;
     QComboBox* ev_zmode_combo_ = nullptr;
     QCheckBox* ev_pooled_chk_ = nullptr;
     QComboBox* ev_cmap_combo_ = nullptr;
