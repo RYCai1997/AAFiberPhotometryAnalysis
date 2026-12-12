@@ -57,6 +57,8 @@ private:
 
     QComboBox* filter_name_combo_ = nullptr;
     QComboBox* preview_ch_combo_ = nullptr;
+    QComboBox* x_unit_combo_ = nullptr;
+    QString active_x_unit_ = "min";
     QTableWidget* marker_tbl_ = nullptr;
     QLabel* count_lbl_ = nullptr;
 

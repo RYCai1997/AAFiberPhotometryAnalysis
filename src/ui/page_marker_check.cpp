@@ -62,7 +62,7 @@ public:
 
         auto* mrow = new QHBoxLayout();
         motion_e_ = new QLineEdit(); motion_e_->setPlaceholderText("Optional FreezingOutput.csv");
-        auto* mb = new QPushButton("..."); mb->setFixedWidth(32);
+        auto* mb = new QPushButton("..."); mb->setFixedWidth(38);
         mrow->addWidget(motion_e_, 1); mrow->addWidget(mb);
 
         pf->addRow("Search Start:", start_s_);
@@ -198,7 +198,7 @@ PageMarkerCheck::PageMarkerCheck(QWidget* parent) : QWidget(parent) {
     auto* hint = new QLabel("Tip: Click or Alt+Drag markers on plot, then Right-Click (plot or table) for batch Name / Duration / Time editing. Shift+Click plot to pick time.");
     hint->setProperty("pageDesc", true);
     hint->setWordWrap(true);
-    auto* next_btn = new QPushButton("3. Single Trace Analysis ->");
+    auto* next_btn = new QPushButton("3. Data QC ->");
     next_btn->setProperty("primary", true);
     top->addWidget(hdr);
     top->addSpacing(10);
@@ -327,10 +327,18 @@ PageMarkerCheck::PageMarkerCheck(QWidget* parent) : QWidget(parent) {
     rlay->setContentsMargins(6, 0, 0, 0);
     auto* ptop = new QHBoxLayout();
     preview_ch_combo_ = new QComboBox();
+    x_unit_combo_ = new QComboBox();
+    x_unit_combo_->addItem("Auto", "auto");
+    x_unit_combo_->addItem("s", "s");
+    x_unit_combo_->addItem("min", "min");
+    x_unit_combo_->addItem("h", "h");
+    x_unit_combo_->setFixedWidth(112);
     auto* reset_btn = new QPushButton("Restore View");
     ptop->addWidget(new QLabel("Preview Channel:"));
     ptop->addWidget(preview_ch_combo_);
     ptop->addStretch();
+    ptop->addWidget(new QLabel("X Unit:"));
+    ptop->addWidget(x_unit_combo_);
     ptop->addWidget(reset_btn);
     rlay->addLayout(ptop);
 
@@ -347,6 +355,7 @@ PageMarkerCheck::PageMarkerCheck(QWidget* parent) : QWidget(parent) {
     connect(next_btn, &QPushButton::clicked, this, &PageMarkerCheck::goToSingleTrace);
     connect(filter_name_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { refreshTableAndPlot(true); });
     connect(preview_ch_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { refreshTableAndPlot(false); });
+    connect(x_unit_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { refreshTableAndPlot(true); });
     connect(reset_btn, &QPushButton::clicked, plot_view_->canvas(), &SciPlotCanvas::restoreInitialView);
     connect(inj_detect_btn_, &QPushButton::clicked, this, &PageMarkerCheck::openInjectionDetectorDialog);
     connect(b_rest, &QPushButton::clicked, this, &PageMarkerCheck::restoreOriginalMarkers);
@@ -363,7 +372,8 @@ PageMarkerCheck::PageMarkerCheck(QWidget* parent) : QWidget(parent) {
     connect(marker_tbl_, &QTableWidget::itemSelectionChanged, this, &PageMarkerCheck::onTableSelectionChanged);
     connect(plot_view_->canvas(), &SciPlotCanvas::markerSelectionChanged, this, &PageMarkerCheck::onPlotMarkerSelectionChanged);
     connect(plot_view_->canvas(), &SciPlotCanvas::markerContextMenuRequested, this, &PageMarkerCheck::showMarkerContextMenu);
-    connect(plot_view_->canvas(), &SciPlotCanvas::timePicked, this, [this](double x_min) {
+    connect(plot_view_->canvas(), &SciPlotCanvas::timePicked, this, [this](double x_display) {
+        double x_min = x_display * time_unit_seconds_per_unit(active_x_unit_) / 60.0;
         double v = (add_time_unit_->currentIndex() == 1) ? (x_min * 60.0) : x_min;
         add_time_spin_->setValue(std::max(0.0, v));
     });
@@ -472,6 +482,15 @@ void PageMarkerCheck::refreshTableAndPlot(bool preserve_zoom) {
     std::string ch = preview_ch_combo_->currentText().toStdString();
     if (!recording_->channel_wavelengths.count(ch)) return;
 
+    double span_s = recording_->time_s.empty() ? 0.0 : (recording_->time_s.back() - recording_->time_s.front());
+    QString auto_u = choose_auto_time_unit(span_s);
+    x_unit_combo_->setItemText(0, QString("Auto (%1)").arg(auto_u));
+    QString mode = x_unit_combo_->currentData().toString();
+    QString target_u = (mode == "auto") ? auto_u : mode;
+    QString prev_u = active_x_unit_;
+    bool unit_changed = (target_u != prev_u);
+    auto [prev_l, prev_r] = plot_view_->canvas()->currentXRange();
+
     std::vector<PlotPanelSpec> panels;
     const auto& wls = recording_->channel_wavelengths.at(ch);
     for (size_t wi = 0; wi < wls.size(); ++wi) {
@@ -491,10 +510,17 @@ void PageMarkerCheck::refreshTableAndPlot(bool preserve_zoom) {
             vl.marker_index = midx;
             p.vlines.push_back(vl);
         }
+        rescale_panel_x_unit(p, "min", target_u);
         panels.push_back(std::move(p));
     }
-    if (!panels.empty()) panels.back().x_label = "Time (min)";
-    plot_view_->canvas()->setPanels(panels, preserve_zoom);
+    if (!panels.empty()) panels.back().x_label = QString("Time (%1)").arg(target_u);
+    active_x_unit_ = target_u;
+    plot_view_->canvas()->setXUnit(target_u);
+    plot_view_->canvas()->setPanels(panels, preserve_zoom && !unit_changed);
+    if (preserve_zoom && unit_changed && prev_r > prev_l) {
+        double factor = time_unit_seconds_per_unit(prev_u) / time_unit_seconds_per_unit(target_u);
+        plot_view_->canvas()->setSharedXRange(prev_l * factor, prev_r * factor);
+    }
 }
 
 void PageMarkerCheck::addSingleMarker() {

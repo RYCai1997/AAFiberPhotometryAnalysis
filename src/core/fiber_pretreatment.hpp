@@ -27,6 +27,33 @@ struct RwdMarker {
     std::string source = "original"; // "original", "manual", "batch", "auto_injection"
 };
 
+// Pre-bleaching Data QC: Artifact Removal (excise & splice) and Signal Jump Correction
+struct ArtifactRemoveInterval {
+    double start_min = 0.0;
+    double end_min = 0.0;
+    std::string note;
+};
+
+struct SignalJumpCorrection {
+    std::string channel = "All";    // "All" or specific channel e.g. "CH1"
+    std::string wavelength = "All"; // "All" or specific wavelength e.g. "470"
+    double baseline_start_min = 0.0;
+    double baseline_end_min = 0.0;
+    double jump_start_min = 0.0;
+    double jump_end_min = 0.0;
+    bool apply_to_end = false;      // If true, shift extends from jump_start_min to end of recording
+    std::string note;
+};
+
+struct RwdDataQcConfig {
+    std::vector<ArtifactRemoveInterval> artifact_removals;
+    std::vector<SignalJumpCorrection> jump_corrections;
+
+    bool empty() const {
+        return artifact_removals.empty() && jump_corrections.empty();
+    }
+};
+
 struct RwdRecording {
     std::filesystem::path folder;
     std::filesystem::path source_file; // Fluorescence.csv or data.db
@@ -45,6 +72,16 @@ struct RwdRecording {
     std::vector<std::string> channel_names; // sorted CH1, CH2, ...
     std::vector<RwdMarker> original_markers;
     std::vector<std::string> warnings;
+    RwdDataQcConfig applied_qc;
+};
+
+struct DataQcApplyResult {
+    RwdRecording recording;
+    std::vector<RwdMarker> working_markers;
+    size_t removed_samples = 0;
+    size_t relocated_markers = 0;         // Markers inside removed intervals relocated to the splice point
+    std::vector<double> splice_times_min; // Post-splice timestamps where artifact intervals were excised
+    std::vector<std::string> log_notes;
 };
 
 struct ModelSuggestion {
@@ -223,6 +260,11 @@ struct RwdEventConfig {
     double baseline_seconds = 5.0;
     bool pool_baseline_sd = false;
     std::string average_z_mode = "mean_of_trials";
+    // Post-calculation smoothing & downsampling (applied AFTER dF/F0 & Z-score calculation)
+    double smooth_s = 0.0;
+    bool downsample_enabled = false;
+    std::string downsample_mode = "points"; // "points" (Every N pts) or "seconds" (Every T sec)
+    double downsample_value = 1.0;
 };
 
 struct EventTrialData {
@@ -286,6 +328,7 @@ private:
 struct SessionState {
     RwdRecording recording;
     std::vector<RwdMarker> working_markers;
+    RwdDataQcConfig qc_config;
     bool has_saved_config = false;
     RwdProcessingConfig processing_config;
     RwdNormConfig norm_config;
@@ -294,12 +337,20 @@ struct SessionState {
     double event_base_s = 5.0;
     bool event_pooled_sd = false;
     std::string event_z_mode = "mean_of_trials";
+    double event_smooth_s = 0.0;
+    bool event_downsample_enabled = false;
+    std::string event_downsample_mode = "points";
+    double event_downsample_value = 1.0;
+    bool event_has_result = false;
+    std::vector<std::string> event_signal_keys;
+    std::vector<std::string> event_marker_names;
     std::string event_heatmap_cmap = "bgy";
     bool event_heatmap_auto = true;
     double event_heatmap_vmin = -5.0;
     double event_heatmap_vmax = 5.0;
     std::map<std::string, BleachingFitResult> saved_fits;
     bool loaded_from_binary_cache = false;
+    std::string restored_analysis_source; // e.g. output_Mouse_CH1_470/analysis_params.json
     double load_elapsed_ms = 0.0;
 };
 
@@ -343,6 +394,13 @@ RwdRecording load_inper_as_recording(
     const std::filesystem::path& folder_or_db,
     const std::function<void(const std::string&)>& log_cb = nullptr,
     const std::atomic<bool>* cancel = nullptr);
+
+// Pre-bleaching Data QC: applies signal jump corrections (in original coordinates)
+// followed by artifact interval removal (excise & splice with marker timestamp adjustment).
+DataQcApplyResult apply_data_qc(
+    const RwdRecording& raw_rec,
+    const std::vector<RwdMarker>& raw_markers,
+    const RwdDataQcConfig& qc_cfg);
 
 // Non-destructive atomic binary session save/load
 void save_session_binary(const std::filesystem::path& session_file, const SessionState& state);
@@ -440,6 +498,8 @@ struct RwdExportOptions {
     double heatmap_vmin = -5.0;
     double heatmap_vmax = 5.0;
     std::string export_annotation = "none";
+    // Optional pre-QC working markers so reloading a saved analysis with Data QC restores raw markers cleanly
+    std::vector<RwdMarker> raw_working_markers;
 };
 
 std::filesystem::path export_rwd_tables_and_json(
@@ -459,20 +519,61 @@ struct SavedAnalysisDiffRow {
     std::string current_value;
 };
 
+struct SavedAnalysisSummary {
+    std::filesystem::path json_path;
+    std::string folder_name;
+    std::string export_time;
+    std::string channel;
+    std::string analysis_wavelength;
+    std::string reference_wavelength;
+    std::string combine_mode;
+    std::vector<std::string> events;
+    bool has_qc = false;
+    bool has_full_snapshot = false;
+};
+
 struct LoadedSavedAnalysis {
     std::filesystem::path json_path;
     nlohmann::json raw_json;
+    std::string export_time;
     RwdProcessingConfig config;
     RwdNormConfig norm_config;
+    bool has_norm_config = false;
+    RwdDataQcConfig qc_config;
     std::vector<RwdMarker> restored_markers;
+    bool has_restored_markers = false;
     std::string suggested_output_name;
     std::map<std::string, BleachingFitResult> saved_fits;
     bool fingerprint_matches = true;
+
+    bool has_event_config = false;
+    double event_pre_s = 5.0;
+    double event_post_s = 30.0;
+    double event_base_s = 5.0;
+    bool event_pooled_sd = false;
+    std::string event_z_mode = "mean_of_trials";
+    double event_smooth_s = 0.0;
+    bool event_downsample_enabled = false;
+    std::string event_downsample_mode = "points";
+    double event_downsample_value = 1.0;
+    std::vector<std::string> event_signal_keys;
+    std::vector<std::string> event_marker_names;
+    std::string event_heatmap_cmap = "bgy";
+    bool event_heatmap_auto = true;
+    double event_heatmap_vmin = -5.0;
+    double event_heatmap_vmax = 5.0;
 };
+
+// Discover all saved analysis_params.json (and legacy parameters_and_marker_edits.json) inside <folder>-Analysis/
+std::vector<SavedAnalysisSummary> discover_saved_analyses(const std::filesystem::path& rec_folder);
 
 LoadedSavedAnalysis load_saved_rwd_analysis(
     const std::filesystem::path& json_path,
     const RwdRecording& current_rec);
+
+void apply_saved_analysis_to_session(
+    SessionState& st,
+    const LoadedSavedAnalysis& saved);
 
 std::vector<SavedAnalysisDiffRow> compare_rwd_configs(
     const RwdProcessingConfig& saved,

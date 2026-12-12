@@ -532,40 +532,129 @@ SciPlotCanvas::SciPlotCanvas(QWidget* parent) : QWidget(parent) {
     setMinimumSize(420, 260);
 }
 
-void SciPlotCanvas::setPanels(const std::vector<PlotPanelSpec>& panels, bool preserve_zoom) {
-    auto prev_x = currentXRange();
-    bool had_panels = !panels_.empty();
-    panels_ = panels;
-    computeAutoBounds(!preserve_zoom || !had_panels);
-    if (preserve_zoom && had_panels && prev_x.second > prev_x.first) {
-        for (auto& p : panels_) { p.x_min = prev_x.first; p.x_max = prev_x.second; }
-    }
-    applyMarkerSelectionFlags();
-    updateCanvasMinSize();
+void SciPlotCanvas::invalidateBaseCache() {
+    base_cache_dirty_ = true;
     update();
 }
 
-void SciPlotCanvas::setDarkMode(bool dark) { style_.dark_mode = dark; update(); }
-void SciPlotCanvas::setXUnit(const QString& unit) { style_.x_unit_suffix = unit; update(); }
-void SciPlotCanvas::setRenderStyle(const PlotRenderStyle& style) { style_ = style; update(); }
-void SciPlotCanvas::setLineWidthScale(double scale) { line_width_scale_ = std::clamp(scale, 0.4, 3.0); update(); }
+void SciPlotCanvas::ensureBaseCache() {
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    const QSize lsz = size();
+    if (lsz.width() <= 0 || lsz.height() <= 0) return;
+    if (!base_cache_dirty_ && !base_cache_.isNull() &&
+        base_cache_logical_size_ == lsz && std::abs(base_cache_dpr_ - dpr) < 1e-3) {
+        return;
+    }
+
+    QSize phys(std::max(1, static_cast<int>(std::ceil(lsz.width() * dpr))),
+               std::max(1, static_cast<int>(std::ceil(lsz.height() * dpr))));
+    base_cache_ = QPixmap(phys);
+    base_cache_.setDevicePixelRatio(dpr);
+    base_cache_.fill(Qt::transparent);
+
+    QPainter cp(&base_cache_);
+    const std::vector<PlotPanelSpec>* draw_panels = &panels_;
+    std::vector<PlotPanelSpec> scaled_storage;
+    if (std::abs(line_width_scale_ - 1.0) > 1e-3) {
+        scaled_storage = panels_;
+        for (auto& p : scaled_storage) for (auto& s : p.series) s.line_width *= line_width_scale_;
+        draw_panels = &scaled_storage;
+    }
+
+    if (fixed_figure_mode_) {
+        cp.save();
+        cp.scale(fig_zoom_, fig_zoom_);
+        render_plot_panels(cp, QRectF(0, 0, fixed_fig_w_, fixed_fig_h_), *draw_panels, style_, &panel_rects_);
+        cp.restore();
+
+        // Crisp subtle frame around the fixed-size figure canvas
+        cp.setRenderHint(QPainter::Antialiasing, true);
+        cp.setPen(QPen(QColor(203, 213, 225), 1.0));
+        cp.setBrush(Qt::NoBrush);
+        cp.drawRect(QRectF(0.5, 0.5, lsz.width() - 1.0, lsz.height() - 1.0));
+
+        // On-screen zoom badge in top-right corner (never included in exported SVG/PNG)
+        QFont bf("Segoe UI", 8);
+        bf.setBold(true);
+        cp.setFont(bf);
+        QFontMetrics fm(bf);
+        QString ztxt = QString("Zoom: %1% (Ctrl+Wheel)").arg(static_cast<int>(std::lround(fig_zoom_ * 100.0)));
+        int bw = fm.horizontalAdvance(ztxt) + 14;
+        int bh = fm.height() + 6;
+        QRectF pill(std::max(6.0, lsz.width() - bw - 8.0), 8.0, bw, bh);
+        cp.setPen(Qt::NoPen);
+        cp.setBrush(QColor(15, 23, 42, 195));
+        cp.drawRoundedRect(pill, 5.0, 5.0);
+        cp.setPen(QColor(248, 250, 252));
+        cp.drawText(pill, Qt::AlignCenter, ztxt);
+    } else {
+        render_plot_panels(cp, QRectF(0, 0, lsz.width(), lsz.height()), *draw_panels, style_, &panel_rects_);
+    }
+
+    cp.end();
+    base_cache_logical_size_ = lsz;
+    base_cache_dpr_ = dpr;
+    base_cache_dirty_ = false;
+}
+
+void SciPlotCanvas::setPanels(const std::vector<PlotPanelSpec>& panels, bool preserve_zoom) {
+    std::map<int, std::pair<double, double>> prev_group_x;
+    for (const auto& p : panels_) {
+        if (!prev_group_x.count(p.x_group) && p.x_min.has_value() && p.x_max.has_value() && *p.x_max > *p.x_min) {
+            prev_group_x[p.x_group] = {*p.x_min, *p.x_max};
+        }
+    }
+    bool had_panels = !panels_.empty();
+    panels_ = panels;
+    computeAutoBounds(!preserve_zoom || !had_panels);
+    if (preserve_zoom && had_panels) {
+        for (auto& p : panels_) {
+            auto it = prev_group_x.find(p.x_group);
+            if (it != prev_group_x.end() && it->second.second > it->second.first) {
+                p.x_min = it->second.first;
+                p.x_max = it->second.second;
+            }
+        }
+    }
+    applyMarkerSelectionFlags();
+    updateCanvasMinSize();
+    invalidateBaseCache();
+}
+
+void SciPlotCanvas::setDarkMode(bool dark) { style_.dark_mode = dark; invalidateBaseCache(); }
+void SciPlotCanvas::setXUnit(const QString& unit) { style_.x_unit_suffix = unit; invalidateBaseCache(); }
+void SciPlotCanvas::setRenderStyle(const PlotRenderStyle& style) { style_ = style; invalidateBaseCache(); }
+void SciPlotCanvas::setLineWidthScale(double scale) { line_width_scale_ = std::clamp(scale, 0.4, 3.0); invalidateBaseCache(); }
 
 void SciPlotCanvas::computeAutoBounds(bool reset_initial) {
     if (panels_.empty()) return;
-    double gx0 = std::numeric_limits<double>::infinity(), gx1 = -std::numeric_limits<double>::infinity();
+    std::map<int, std::pair<double, double>> grp_bounds;
+    init_x_.resize(panels_.size());
     init_y_.resize(panels_.size());
     for (size_t i = 0; i < panels_.size(); ++i) {
         double x0, x1, y0, y1;
         infer_panel_bounds(panels_[i], x0, x1, y0, y1);
-        gx0 = std::min(gx0, x0); gx1 = std::max(gx1, x1);
+        int g = panels_[i].x_group;
+        auto it = grp_bounds.find(g);
+        if (it == grp_bounds.end()) grp_bounds[g] = {x0, x1};
+        else {
+            it->second.first = std::min(it->second.first, x0);
+            it->second.second = std::max(it->second.second, x1);
+        }
         if (!panels_[i].y_min.has_value()) panels_[i].y_min = y0;
         if (!panels_[i].y_max.has_value()) panels_[i].y_max = y1;
         if (reset_initial) init_y_[i] = {*panels_[i].y_min, *panels_[i].y_max};
     }
-    if (!std::isfinite(gx0) || !std::isfinite(gx1) || gx1 <= gx0) { gx0 = 0.0; gx1 = 1.0; }
-    for (auto& p : panels_) {
-        if (!p.x_min.has_value()) p.x_min = gx0;
-        if (!p.x_max.has_value()) p.x_max = gx1;
+    for (auto& [g, b] : grp_bounds) {
+        if (!std::isfinite(b.first) || !std::isfinite(b.second) || b.second <= b.first) {
+            b = {0.0, 1.0};
+        }
+    }
+    for (size_t i = 0; i < panels_.size(); ++i) {
+        auto b = grp_bounds[panels_[i].x_group];
+        if (!panels_[i].x_min.has_value()) panels_[i].x_min = b.first;
+        if (!panels_[i].x_max.has_value()) panels_[i].x_max = b.second;
+        if (reset_initial) init_x_[i] = {*panels_[i].x_min, *panels_[i].x_max};
     }
     if (reset_initial) { init_xmin_ = *panels_[0].x_min; init_xmax_ = *panels_[0].x_max; }
 }
@@ -602,7 +691,7 @@ void SciPlotCanvas::setFixedFigurePreviewMode(bool enabled, int logical_w, int l
         setMouseTracking(true);
     }
     updateCanvasMinSize();
-    update();
+    invalidateBaseCache();
 }
 
 void SciPlotCanvas::setFixedFigureSize(int logical_w, int logical_h) {
@@ -610,7 +699,7 @@ void SciPlotCanvas::setFixedFigureSize(int logical_w, int logical_h) {
     fixed_fig_h_ = std::max(150, logical_h);
     if (fixed_figure_mode_) {
         updateCanvasMinSize();
-        update();
+        invalidateBaseCache();
     }
 }
 
@@ -618,7 +707,7 @@ void SciPlotCanvas::setFigureZoom(double zoom) {
     fig_zoom_ = std::clamp(zoom, 0.20, 4.00);
     if (fixed_figure_mode_) {
         updateCanvasMinSize();
-        update();
+        invalidateBaseCache();
     }
 }
 
@@ -629,11 +718,23 @@ void SciPlotCanvas::handleCtrlZoomWheel(QWheelEvent* event) {
     event->accept();
 }
 
-void SciPlotCanvas::setSharedXRange(double xmin, double xmax) {
+void SciPlotCanvas::setGroupXRange(int x_group, double xmin, double xmax) {
     if (!(std::isfinite(xmin) && std::isfinite(xmax) && xmax > xmin)) return;
-    for (auto& p : panels_) { p.x_min = xmin; p.x_max = xmax; }
-    emit viewLimitsChanged(xmin, xmax);
-    update();
+    bool touched_primary = false;
+    for (size_t i = 0; i < panels_.size(); ++i) {
+        if (panels_[i].x_group == x_group) {
+            panels_[i].x_min = xmin;
+            panels_[i].x_max = xmax;
+            if (i == 0) touched_primary = true;
+        }
+    }
+    if (touched_primary) emit viewLimitsChanged(xmin, xmax);
+    invalidateBaseCache();
+}
+
+void SciPlotCanvas::setSharedXRange(double xmin, double xmax) {
+    int primary_grp = panels_.empty() ? 0 : panels_[0].x_group;
+    setGroupXRange(primary_grp, xmin, xmax);
 }
 
 void SciPlotCanvas::setPanelYRange(int pi, double ymin, double ymax) {
@@ -641,7 +742,7 @@ void SciPlotCanvas::setPanelYRange(int pi, double ymin, double ymax) {
     panels_[static_cast<size_t>(pi)].y_min = ymin;
     panels_[static_cast<size_t>(pi)].y_max = ymax;
     emit panelYChanged(pi, ymin, ymax);
-    update();
+    invalidateBaseCache();
 }
 
 void SciPlotCanvas::autoScaleAllY() {
@@ -651,19 +752,28 @@ void SciPlotCanvas::autoScaleAllY() {
         panels_[i].y_min = y0; panels_[i].y_max = y1;
         emit panelYChanged(static_cast<int>(i), y0, y1);
     }
-    update();
+    invalidateBaseCache();
 }
 
 void SciPlotCanvas::restoreInitialView() {
     for (size_t i = 0; i < panels_.size(); ++i) {
-        panels_[i].x_min = init_xmin_; panels_[i].x_max = init_xmax_;
+        if (i < init_x_.size()) { panels_[i].x_min = init_x_[i].first; panels_[i].x_max = init_x_[i].second; }
+        else { panels_[i].x_min = init_xmin_; panels_[i].x_max = init_xmax_; }
         if (i < init_y_.size()) { panels_[i].y_min = init_y_[i].first; panels_[i].y_max = init_y_[i].second; emit panelYChanged(static_cast<int>(i), init_y_[i].first, init_y_[i].second); }
     }
     emit viewLimitsChanged(init_xmin_, init_xmax_);
-    update();
+    invalidateBaseCache();
 }
 
-void SciPlotCanvas::setRegionEditEnabled(bool enabled) { region_edit_enabled_ = enabled; update(); }
+QString SciPlotCanvas::panelXUnit(int panel_idx) const {
+    if (panel_idx >= 0 && panel_idx < static_cast<int>(panels_.size())) {
+        const auto& u = panels_[static_cast<size_t>(panel_idx)].x_unit_override;
+        if (!u.isEmpty()) return u;
+    }
+    return style_.x_unit_suffix;
+}
+
+void SciPlotCanvas::setRegionEditEnabled(bool enabled) { region_edit_enabled_ = enabled; invalidateBaseCache(); }
 
 void SciPlotCanvas::setEditableRegions(const std::vector<std::pair<double, double>>& regions, int sel) {
     edit_regions_ = regions; selected_region_ = sel;
@@ -676,15 +786,15 @@ void SciPlotCanvas::setEditableRegions(const std::vector<std::pair<double, doubl
                 is_s ? QColor(2, 132, 199, 240) : QColor(13, 148, 136, 190), QString("R%1").arg(i + 1)});
         }
     }
-    update();
+    invalidateBaseCache();
 }
 
-void SciPlotCanvas::setMarkerInteractionEnabled(bool enabled) { marker_interaction_enabled_ = enabled; update(); }
+void SciPlotCanvas::setMarkerInteractionEnabled(bool enabled) { marker_interaction_enabled_ = enabled; invalidateBaseCache(); }
 
 void SciPlotCanvas::setSelectedMarkerIndices(const std::set<int>& indices) {
     selected_markers_ = indices;
     applyMarkerSelectionFlags();
-    update();
+    invalidateBaseCache();
 }
 
 void SciPlotCanvas::applyMarkerSelectionFlags() {
@@ -744,45 +854,12 @@ double SciPlotCanvas::dataToScreenX(int p, double dx) const {
 }
 
 void SciPlotCanvas::paintEvent(QPaintEvent*) {
+    ensureBaseCache();
     QPainter painter(this);
-    const std::vector<PlotPanelSpec>* draw_panels = &panels_;
-    std::vector<PlotPanelSpec> scaled_storage;
-    if (std::abs(line_width_scale_ - 1.0) > 1e-3) {
-        scaled_storage = panels_;
-        for (auto& p : scaled_storage) for (auto& s : p.series) s.line_width *= line_width_scale_;
-        draw_panels = &scaled_storage;
+    if (!base_cache_.isNull()) {
+        painter.drawPixmap(0, 0, base_cache_);
     }
-
-    if (fixed_figure_mode_) {
-        painter.save();
-        painter.scale(fig_zoom_, fig_zoom_);
-        render_plot_panels(painter, QRectF(0, 0, fixed_fig_w_, fixed_fig_h_), *draw_panels, style_, &panel_rects_);
-        painter.restore();
-
-        // Crisp subtle frame around the fixed-size figure canvas
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setPen(QPen(QColor(203, 213, 225), 1.0));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawRect(QRectF(0.5, 0.5, width() - 1.0, height() - 1.0));
-
-        // On-screen zoom badge in top-right corner (never included in exported SVG/PNG)
-        QFont bf("Segoe UI", 8);
-        bf.setBold(true);
-        painter.setFont(bf);
-        QFontMetrics fm(bf);
-        QString ztxt = QString("Zoom: %1% (Ctrl+Wheel)").arg(static_cast<int>(std::lround(fig_zoom_ * 100.0)));
-        int bw = fm.horizontalAdvance(ztxt) + 14;
-        int bh = fm.height() + 6;
-        QRectF pill(std::max(6.0, width() - bw - 8.0), 8.0, bw, bh);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(15, 23, 42, 195));
-        painter.drawRoundedRect(pill, 5.0, 5.0);
-        painter.setPen(QColor(248, 250, 252));
-        painter.drawText(pill, Qt::AlignCenter, ztxt);
-        return;
-    }
-
-    render_plot_panels(painter, rect(), *draw_panels, style_, &panel_rects_);
+    if (fixed_figure_mode_) return;
 
     if ((drag_mode_ == DragMode::BoxZoom || drag_mode_ == DragMode::MarkerBoxSelect) &&
         drag_panel_ >= 0 && drag_panel_ < static_cast<int>(panel_rects_.size())) {
@@ -805,7 +882,7 @@ void SciPlotCanvas::paintEvent(QPaintEvent*) {
             painter.drawLine(QPointF(pr.left(), hover_pos_.y()), QPointF(pr.right(), hover_pos_.y()));
             double dx = screenToDataX(hover_panel_, hover_pos_.x()), dy = screenToDataY(hover_panel_, hover_pos_.y());
             QFont pf("Segoe UI", 8); painter.setFont(pf);
-            QString xtxt = QString("%1 %2").arg(dx, 0, 'f', 3).arg(style_.x_unit_suffix);
+            QString xtxt = QString("%1 %2").arg(dx, 0, 'f', 3).arg(panelXUnit(hover_panel_));
             QString ytxt = QString::number(dy, 'g', 5);
             QFontMetrics fm(pf);
             QRectF xpill(hover_pos_.x() - fm.horizontalAdvance(xtxt) * 0.5 - 6, pr.bottom() + 2, fm.horizontalAdvance(xtxt) + 12, fm.height() + 4);
@@ -832,11 +909,13 @@ void SciPlotCanvas::mousePressEvent(QMouseEvent* event) {
             setCursor(Qt::SizeVerCursor); return;
         }
     }
-    const auto& lr = panel_rects_.back();
-    if (pos.y() > lr.bottom() && pos.y() <= lr.bottom() + 42 && pos.x() >= lr.left() && pos.x() <= lr.right()) {
-        drag_mode_ = DragMode::PanX; drag_panel_ = static_cast<int>(panel_rects_.size() - 1);
-        drag_init_xmin_ = panels_[0].x_min.value_or(0.0); drag_init_xmax_ = panels_[0].x_max.value_or(1.0);
-        setCursor(Qt::SizeHorCursor); return;
+    for (size_t i = 0; i < panel_rects_.size(); ++i) {
+        const auto& r = panel_rects_[i];
+        if (pos.y() > r.bottom() && pos.y() <= r.bottom() + 36 && pos.x() >= r.left() && pos.x() <= r.right()) {
+            drag_mode_ = DragMode::PanX; drag_panel_ = static_cast<int>(i);
+            drag_init_xmin_ = panels_[i].x_min.value_or(0.0); drag_init_xmax_ = panels_[i].x_max.value_or(1.0);
+            setCursor(Qt::SizeHorCursor); return;
+        }
     }
 
     int p = hitPanel(pos);
@@ -861,7 +940,7 @@ void SciPlotCanvas::mousePressEvent(QMouseEvent* event) {
                 selected_markers_ = {mid};
             }
             applyMarkerSelectionFlags();
-            update();
+            invalidateBaseCache();
             emit markerSelectionChanged(std::vector<int>(selected_markers_.begin(), selected_markers_.end()));
             return;
         }
@@ -885,9 +964,9 @@ void SciPlotCanvas::mousePressEvent(QMouseEvent* event) {
 void SciPlotCanvas::mouseMoveEvent(QMouseEvent* event) {
     if (fixed_figure_mode_) return;
     QPointF pos = event->position(); drag_cur_pos_ = pos;
-    if (drag_mode_ == DragMode::PanX && drag_panel_ >= 0) {
+    if (drag_mode_ == DragMode::PanX && drag_panel_ >= 0 && drag_panel_ < static_cast<int>(panels_.size())) {
         double shift = -(pos.x() - drag_start_pos_.x()) / std::max(1.0, panel_rects_[static_cast<size_t>(drag_panel_)].width()) * (drag_init_xmax_ - drag_init_xmin_);
-        setSharedXRange(drag_init_xmin_ + shift, drag_init_xmax_ + shift); return;
+        setGroupXRange(panels_[static_cast<size_t>(drag_panel_)].x_group, drag_init_xmin_ + shift, drag_init_xmax_ + shift); return;
     }
     if (drag_mode_ == DragMode::PanY && drag_panel_ >= 0) {
         double shift = (pos.y() - drag_start_pos_.y()) / std::max(1.0, panel_rects_[static_cast<size_t>(drag_panel_)].height()) * (drag_init_ymax_ - drag_init_ymin_);
@@ -907,9 +986,10 @@ void SciPlotCanvas::mouseMoveEvent(QMouseEvent* event) {
     if (drag_mode_ == DragMode::BoxZoom || drag_mode_ == DragMode::MarkerBoxSelect) { update(); return; }
 
     int p = hitPanel(pos);
+    bool was_active = hover_active_;
     hover_panel_ = p; hover_active_ = (p >= 0); hover_pos_ = pos;
     if (p >= 0) emit hoverCoordinates(p, screenToDataX(p, pos.x()), screenToDataY(p, pos.y()));
-    update();
+    if (hover_active_ || was_active) update(); // Blits cached base_cache_ (<0.2 ms) + crosshair only!
 }
 
 void SciPlotCanvas::mouseReleaseEvent(QMouseEvent* event) {
@@ -925,13 +1005,17 @@ void SciPlotCanvas::mouseReleaseEvent(QMouseEvent* event) {
             }
         }
         applyMarkerSelectionFlags();
+        invalidateBaseCache();
         emit markerSelectionChanged(std::vector<int>(selected_markers_.begin(), selected_markers_.end()));
     } else if (drag_mode_ == DragMode::BoxZoom && drag_panel_ >= 0) {
         QRectF sel = QRectF(drag_start_pos_, drag_cur_pos_).normalized();
         if (sel.width() > 8.0 && sel.height() > 8.0) {
             double nx0 = screenToDataX(drag_panel_, sel.left()), nx1 = screenToDataX(drag_panel_, sel.right());
             double ny0 = screenToDataY(drag_panel_, sel.bottom()), ny1 = screenToDataY(drag_panel_, sel.top());
-            if (nx1 > nx0 && ny1 > ny0) { setSharedXRange(nx0, nx1); setPanelYRange(drag_panel_, ny0, ny1); }
+            if (nx1 > nx0 && ny1 > ny0) {
+                setGroupXRange(panels_[static_cast<size_t>(drag_panel_)].x_group, nx0, nx1);
+                setPanelYRange(drag_panel_, ny0, ny1);
+            }
         }
     }
     drag_mode_ = DragMode::None; drag_panel_ = -1; unsetCursor(); update();
@@ -945,7 +1029,7 @@ void SciPlotCanvas::contextMenuEvent(QContextMenuEvent* event) {
     if (mid >= 0 && !selected_markers_.count(mid)) {
         selected_markers_ = {mid};
         applyMarkerSelectionFlags();
-        update();
+        invalidateBaseCache();
         emit markerSelectionChanged(std::vector<int>(selected_markers_.begin(), selected_markers_.end()));
     }
     if (!selected_markers_.empty()) {
@@ -982,8 +1066,9 @@ void SciPlotCanvas::wheelEvent(QWheelEvent* event) {
             setPanelYRange(p, cy - (cy - y0) * factor, cy + (y1 - cy) * factor);
         } else {
             double cx = screenToDataX(p, event->position().x());
-            auto [x0, x1] = currentXRange();
-            setSharedXRange(cx - (cx - x0) * factor, cx + (x1 - cx) * factor);
+            double x0 = panels_[static_cast<size_t>(p)].x_min.value_or(0.0);
+            double x1 = panels_[static_cast<size_t>(p)].x_max.value_or(1.0);
+            setGroupXRange(panels_[static_cast<size_t>(p)].x_group, cx - (cx - x0) * factor, cx + (x1 - cx) * factor);
         }
         event->accept();
         return;

@@ -33,16 +33,19 @@ public:
     void setSession(const SessionState& st);
     void clearSession();
     void setWorkingMarkers(const std::vector<RwdMarker>& markers);
+    void setRawWorkingMarkers(const std::vector<RwdMarker>& raw_markers) { raw_working_markers_ = raw_markers; }
     void setDarkMode(bool dark);
 
     SessionState buildCurrentSessionState() const;
 
 signals:
     void sessionStateChanged(const SessionState& state);
+    void savedAnalysisLoaded(const LoadedSavedAnalysis& saved);
 
 private slots:
     void onChannelChanged();
     void resetToRawData();
+    void openLoadSavedAnalysisDialog();
     void onRangeUnitChanged();
     void autoSearchOffsets();
     void applyBleachingCorrection();
@@ -81,6 +84,7 @@ private:
 
     void rebuildChannelControls();
     void updateExportFolderName();
+    void refreshSavedAnalysesButton();
     void populateMarkerSelectors();
     void populateSignalSelector();
     RwdProcessingConfig readProcessingConfigFromUi() const;
@@ -94,6 +98,7 @@ private:
     void refreshPlotsForCurrentTab(bool preserve_zoom = false);
     std::vector<PlotPanelSpec> buildFitTracePanels();
     std::vector<PlotPanelSpec> buildEventPanels();
+    std::vector<PlotPanelSpec> buildExportPreviewPanels(const QString& full_unit, const QString& event_unit);
     void setFitBusy(bool busy);
     void appendStatus(const QString& msg);
     void emitSessionChanged();
@@ -101,11 +106,18 @@ private:
     // State
     std::optional<RwdRecording> recording_;
     std::vector<RwdMarker> working_markers_;
+    std::vector<RwdMarker> raw_working_markers_;
     std::optional<RwdProcessedData> full_processed_;
     std::optional<RwdProcessedData> processed_;
     std::optional<RwdNormalizedData> normalized_;
     std::optional<RwdEventAnalysisResult> event_result_;
     RwdFitCache fit_cache_;
+
+    // Pending auto-restore of Event analysis after applyCorrection() finishes
+    bool pending_auto_events_ = false;
+    std::vector<std::string> pending_event_signals_;
+    std::vector<std::string> pending_event_markers_;
+    std::string pending_export_folder_name_;
 
     // Per-wavelength fit settings
     std::map<std::string, std::string> fit_models_;
@@ -132,6 +144,7 @@ private:
     // Left tabs
     QTabWidget* tabs_ = nullptr;
     QLabel* rec_banner_lbl_ = nullptr;
+    QPushButton* load_saved_btn_ = nullptr;
     QPushButton* reset_raw_btn_ = nullptr;
 
     // Tab 1: Fit
@@ -188,6 +201,10 @@ private:
     QComboBox* ev_base_unit_combo_ = nullptr;
     QComboBox* ev_zmode_combo_ = nullptr;
     QCheckBox* ev_pooled_chk_ = nullptr;
+    QDoubleSpinBox* ev_smooth_s_spin_ = nullptr;
+    QCheckBox* ev_ds_enable_chk_ = nullptr;
+    QComboBox* ev_ds_mode_combo_ = nullptr;
+    QDoubleSpinBox* ev_ds_val_spin_ = nullptr;
     QComboBox* ev_cmap_combo_ = nullptr;
     QCheckBox* ev_cscale_auto_chk_ = nullptr;
     QDoubleSpinBox* ev_cmin_spin_ = nullptr;
@@ -225,7 +242,8 @@ private:
     QDoubleSpinBox* x_left_spin_ = nullptr;
     QDoubleSpinBox* x_span_spin_ = nullptr;
     QDoubleSpinBox* x_right_spin_ = nullptr;
-    QLabel* x_unit_lbl_ = nullptr;
+    QComboBox* x_unit_combo_ = nullptr;
+    QString active_x_unit_ = "min";
     QLabel* hover_lbl_ = nullptr;
 };
 

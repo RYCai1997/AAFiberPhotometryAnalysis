@@ -61,6 +61,7 @@ add_executable(AAFiberPhotometryAnalysis
     src/ui/main_window.cpp
     src/ui/page_data_input.cpp
     src/ui/page_marker_check.cpp
+    src/ui/page_data_qc.cpp
     src/ui/page_single_trace.cpp
     src/ui/page_fiber_batch.cpp
 )

@@ -98,7 +98,7 @@ public:
         lv->setContentsMargins(6, 6, 6, 6);
         lv->setSpacing(8);
 
-        auto* model_grp = new QGroupBox("Fit Model & Parameters", left);
+        auto* model_grp = new QGroupBox("Fit Model && Parameters", left);
         auto* mf = new QFormLayout(model_grp);
         mf->setSpacing(6);
 
@@ -280,30 +280,40 @@ private:
     }
 
     void runSuggest() {
-        auto mask = buildFitMask();
-        auto sug = suggest_bleaching_model(x_sec_, y_adj_, mask);
-        suggest_lbl_->setText(QString("Suggested: %1 — %2")
-                                  .arg(QString::fromStdString(sug.model),
-                                       QString::fromStdString(sug.reason)));
-        int idx = model_combo_->findData(QString::fromStdString(sug.model));
-        if (idx >= 0) model_combo_->setCurrentIndex(idx);
-        runPreviewFit();
+        try {
+            auto mask = buildFitMask();
+            auto sug = suggest_bleaching_model(x_sec_, y_adj_, mask);
+            suggest_lbl_->setText(QString("Suggested: %1 — %2")
+                                      .arg(QString::fromStdString(sug.model),
+                                           QString::fromStdString(sug.reason)));
+            int idx = model_combo_->findData(QString::fromStdString(sug.model));
+            if (idx >= 0) model_combo_->setCurrentIndex(idx);
+            runPreviewFit();
+        } catch (const std::exception& e) {
+            suggest_lbl_->setText(QString("Suggestion note: %1").arg(e.what()));
+        }
     }
 
     void runPreviewFit() {
-        auto mask = buildFitMask();
-        auto res = fit_bleaching_channel(
-            wl_.toStdString(), x_sec_, y_adj_, mask,
-            chosenModel(), chosenBaseMode(), offset_, baseline_,
-            chosenBeta(), chosenSmoothingS(), nullptr);
-        fit_info_lbl_->setText(
-            QString("Model: %1 | Converged: %2 | RMSE: %3 | Selected pts: %4")
-                .arg(QString::fromStdString(res.model))
-                .arg(res.converged ? "Yes" : "Fallback")
-                .arg(std::isfinite(res.rmse_selected) ? QString::number(res.rmse_selected, 'g', 4) : "N/A")
-                .arg(res.selected_samples));
-        updatePlot(&res);
-        plot_view_->canvas()->setEditableRegions(regions_, regions_.empty() ? -1 : 0);
+        try {
+            auto mask = buildFitMask();
+            auto res = fit_bleaching_channel(
+                wl_.toStdString(), x_sec_, y_adj_, mask,
+                chosenModel(), chosenBaseMode(), offset_, baseline_,
+                chosenBeta(), chosenSmoothingS(), nullptr);
+            fit_info_lbl_->setText(
+                QString("Model: %1 | Converged: %2 | RMSE: %3 | Selected pts: %4")
+                    .arg(QString::fromStdString(res.model))
+                    .arg(res.converged ? "Yes" : "Fallback")
+                    .arg(std::isfinite(res.rmse_selected) ? QString::number(res.rmse_selected, 'g', 4) : "N/A")
+                    .arg(res.selected_samples));
+            updatePlot(&res);
+            plot_view_->canvas()->setEditableRegions(regions_, regions_.empty() ? -1 : 0);
+        } catch (const std::exception& e) {
+            fit_info_lbl_->setText(QString("Preview fit error: %1").arg(e.what()));
+            updatePlot(nullptr);
+            plot_view_->canvas()->setEditableRegions(regions_, regions_.empty() ? -1 : 0);
+        }
     }
 
     void updatePlot(const BleachingFitResult* fit) {
@@ -365,6 +375,11 @@ private:
     ScrollablePlotView* plot_view_ = nullptr;
 };
 
+struct AsyncProcessedOutcome {
+    std::optional<RwdProcessedData> data;
+    std::string error;
+};
+
 } // namespace
 
 // ============================================================================
@@ -379,11 +394,16 @@ PageSingleTrace::PageSingleTrace(QWidget* parent) : QWidget(parent) {
     top_bar->setSpacing(8);
     rec_banner_lbl_ = new QLabel("No recording loaded. Go to Step 1 (Data Input) to load a recording folder.", this);
     rec_banner_lbl_->setProperty("pageDesc", true);
+    load_saved_btn_ = new QPushButton("Load Saved Analysis...", this);
+    load_saved_btn_->setToolTip("Inspect, edit, and re-save previously analyzed channels/exports (analysis_params.json)");
+    load_saved_btn_->setEnabled(false);
+    connect(load_saved_btn_, &QPushButton::clicked, this, &PageSingleTrace::openLoadSavedAnalysisDialog);
     reset_raw_btn_ = new QPushButton("Reset Trace to Raw", this);
     reset_raw_btn_->setToolTip("Revert the current trace back to raw data so you can re-analyze from scratch");
     reset_raw_btn_->setEnabled(false);
     connect(reset_raw_btn_, &QPushButton::clicked, this, &PageSingleTrace::resetToRawData);
     top_bar->addWidget(rec_banner_lbl_, 1);
+    top_bar->addWidget(load_saved_btn_, 0);
     top_bar->addWidget(reset_raw_btn_, 0);
     root->addLayout(top_bar);
 
@@ -391,8 +411,8 @@ PageSingleTrace::PageSingleTrace(QWidget* parent) : QWidget(parent) {
 
     // Left 4-tab control panel (wide enough so ZERO horizontal clipping occurs)
     tabs_ = new QTabWidget(this);
-    tabs_->setMinimumWidth(440);
-    tabs_->setMaximumWidth(530);
+    tabs_->setMinimumWidth(465);
+    tabs_->setMaximumWidth(560);
     tabs_->setUsesScrollButtons(false);
     tabs_->addTab(wrap_tab_scroll(buildFitTab()), "1. Fit");
     tabs_->addTab(wrap_tab_scroll(buildTraceTab()), "2. Trace");
@@ -446,28 +466,36 @@ PageSingleTrace::PageSingleTrace(QWidget* parent) : QWidget(parent) {
     footer->setSpacing(6);
     footer->addWidget(new QLabel("X Left:", right));
     x_left_spin_ = new QDoubleSpinBox(right);
-    x_left_spin_->setRange(-100000.0, 100000.0);
-    x_left_spin_->setDecimals(2);
-    x_left_spin_->setFixedWidth(82);
+    x_left_spin_->setRange(-1e9, 1e9);
+    x_left_spin_->setDecimals(3);
+    x_left_spin_->setFixedWidth(88);
     footer->addWidget(x_left_spin_);
 
     footer->addWidget(new QLabel("Span:", right));
     x_span_spin_ = new QDoubleSpinBox(right);
-    x_span_spin_->setRange(0.05, 100000.0);
-    x_span_spin_->setDecimals(2);
-    x_span_spin_->setFixedWidth(78);
+    x_span_spin_->setRange(0.001, 1e9);
+    x_span_spin_->setDecimals(3);
+    x_span_spin_->setFixedWidth(84);
     footer->addWidget(x_span_spin_);
 
     footer->addWidget(new QLabel("Right:", right));
     x_right_spin_ = new QDoubleSpinBox(right);
-    x_right_spin_->setRange(-100000.0, 100000.0);
-    x_right_spin_->setDecimals(2);
-    x_right_spin_->setFixedWidth(82);
+    x_right_spin_->setRange(-1e9, 1e9);
+    x_right_spin_->setDecimals(3);
+    x_right_spin_->setFixedWidth(88);
     footer->addWidget(x_right_spin_);
 
-    x_unit_lbl_ = new QLabel("min", right);
-    x_unit_lbl_->setProperty("pageDesc", true);
-    footer->addWidget(x_unit_lbl_);
+    x_unit_combo_ = new QComboBox(right);
+    x_unit_combo_->addItem("Auto", "auto");
+    x_unit_combo_->addItem("s", "s");
+    x_unit_combo_->addItem("min", "min");
+    x_unit_combo_->addItem("h", "h");
+    x_unit_combo_->setFixedWidth(112);
+    connect(x_unit_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (updating_ui_) return;
+        refreshPlotsForCurrentTab(true);
+    });
+    footer->addWidget(x_unit_combo_);
 
     auto* reset_btn = new QPushButton("Reset View", right);
     connect(reset_btn, &QPushButton::clicked, this, &PageSingleTrace::resetPlotView);
@@ -497,7 +525,7 @@ PageSingleTrace::PageSingleTrace(QWidget* parent) : QWidget(parent) {
             this, &PageSingleTrace::onPlotViewLimitsChanged);
     connect(plot_view_->canvas(), &SciPlotCanvas::hoverCoordinates, this,
             [this](int panel_idx, double x, double y) {
-                QString u = (tabs_->currentIndex() == 2) ? "s" : "min";
+                QString u = plot_view_->canvas()->panelXUnit(panel_idx);
                 hover_lbl_->setText(QString("Panel %1 | X: %2 %3, Y: %4")
                                         .arg(panel_idx + 1)
                                         .arg(x, 0, 'f', 3)
@@ -563,7 +591,7 @@ QWidget* PageSingleTrace::buildFitTab() {
     excl_after_spin_->setValue(60.0);
     excl_unit_combo_ = new QComboBox(wl_grp);
     excl_unit_combo_->addItems({"s", "min"});
-    excl_unit_combo_->setFixedWidth(54);
+    excl_unit_combo_->setFixedWidth(66);
     connect(excl_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         if (updating_ui_) return;
         double factor = (excl_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
@@ -601,7 +629,7 @@ QWidget* PageSingleTrace::buildFitTab() {
     range_end_spin_->setMinimumWidth(72);
     range_unit_combo_ = new QComboBox(rng_grp);
     range_unit_combo_->addItems({"min", "s"});
-    range_unit_combo_->setFixedWidth(58);
+    range_unit_combo_->setFixedWidth(66);
     connect(range_unit_combo_, &QComboBox::currentIndexChanged, this, &PageSingleTrace::onRangeUnitChanged);
     rng_row->addWidget(range_start_spin_, 1);
     rng_row->addWidget(new QLabel("to", rng_grp));
@@ -727,7 +755,7 @@ QWidget* PageSingleTrace::buildTraceTab() {
     base_end_spin_->setValue(1.0);
     base_manual_unit_combo_ = new QComboBox(norm_grp);
     base_manual_unit_combo_->addItems({"min", "s"});
-    base_manual_unit_combo_->setFixedWidth(54);
+    base_manual_unit_combo_->setFixedWidth(66);
     connect(base_manual_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         if (updating_ui_) return;
         double factor = (base_manual_unit_combo_->currentText() == "s") ? 60.0 : (1.0 / 60.0);
@@ -751,7 +779,7 @@ QWidget* PageSingleTrace::buildTraceTab() {
     base_pre_s_spin_->setValue(60.0);
     base_pre_unit_combo_ = new QComboBox(norm_grp);
     base_pre_unit_combo_->addItems({"s", "min"});
-    base_pre_unit_combo_->setFixedWidth(54);
+    base_pre_unit_combo_->setFixedWidth(66);
     connect(base_pre_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         if (updating_ui_) return;
         double factor = (base_pre_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
@@ -814,7 +842,7 @@ QWidget* PageSingleTrace::buildEventsTab() {
     connect(ev_filter_combo_, &QComboBox::currentIndexChanged, this, &PageSingleTrace::onEventFilterChanged);
     frow->addWidget(ev_filter_combo_, 1);
     auto* sel_all = new QPushButton("All", mk_grp);
-    sel_all->setFixedWidth(48);
+    sel_all->setFixedWidth(54);
     connect(sel_all, &QPushButton::clicked, this, [this]() { ev_marker_list_->selectAll(); });
     frow->addWidget(sel_all);
     mv->addLayout(frow);
@@ -842,7 +870,7 @@ QWidget* PageSingleTrace::buildEventsTab() {
     ev_post_spin_->setValue(30.0);
     ev_win_unit_combo_ = new QComboBox(p_grp);
     ev_win_unit_combo_->addItems({"s", "min"});
-    ev_win_unit_combo_->setFixedWidth(54);
+    ev_win_unit_combo_->setFixedWidth(66);
     connect(ev_win_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         if (updating_ui_) return;
         double factor = (ev_win_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
@@ -864,7 +892,7 @@ QWidget* PageSingleTrace::buildEventsTab() {
     ev_base_spin_->setValue(5.0);
     ev_base_unit_combo_ = new QComboBox(p_grp);
     ev_base_unit_combo_->addItems({"s", "min"});
-    ev_base_unit_combo_->setFixedWidth(54);
+    ev_base_unit_combo_->setFixedWidth(66);
     connect(ev_base_unit_combo_, &QComboBox::currentIndexChanged, this, [this](int) {
         if (updating_ui_) return;
         double factor = (ev_base_unit_combo_->currentText() == "min") ? (1.0 / 60.0) : 60.0;
@@ -881,6 +909,46 @@ QWidget* PageSingleTrace::buildEventsTab() {
 
     ev_pooled_chk_ = new QCheckBox("Use pooled baseline SD across trials", p_grp);
     pf->addRow(ev_pooled_chk_);
+
+    ev_smooth_s_spin_ = new QDoubleSpinBox(p_grp);
+    ev_smooth_s_spin_->setRange(0.0, 1e9);
+    ev_smooth_s_spin_->setDecimals(2);
+    ev_smooth_s_spin_->setSuffix(" s");
+    ev_smooth_s_spin_->setValue(0.0);
+    ev_smooth_s_spin_->setToolTip("Centered moving average applied AFTER dF/F0 & Z-score calculation (0 = off); exported to CSV & plots");
+    pf->addRow("Post Smooth:", ev_smooth_s_spin_);
+
+    ev_ds_enable_chk_ = new QCheckBox("Enable post-calc event downsampling", p_grp);
+    ev_ds_enable_chk_->setToolTip("Downsample aligned event traces AFTER dF/F0 & Z-score calculation (and smoothing); exported to CSV & plots");
+    pf->addRow(ev_ds_enable_chk_);
+
+    auto* ev_ds_row = new QHBoxLayout();
+    ev_ds_row->setSpacing(4);
+    ev_ds_mode_combo_ = new QComboBox(p_grp);
+    ev_ds_mode_combo_->addItem("Every N pts", "points");
+    ev_ds_mode_combo_->addItem("Every T sec", "seconds");
+    ev_ds_val_spin_ = new QDoubleSpinBox(p_grp);
+    ev_ds_val_spin_->setRange(0.001, 1e9);
+    ev_ds_val_spin_->setDecimals(2);
+    ev_ds_val_spin_->setValue(1.0);
+    ev_ds_mode_combo_->setEnabled(false);
+    ev_ds_val_spin_->setEnabled(false);
+    ev_ds_row->addWidget(ev_ds_mode_combo_, 1);
+    ev_ds_row->addWidget(ev_ds_val_spin_, 1);
+    pf->addRow("Downsample:", ev_ds_row);
+
+    auto recalc_events_if_ready = [this]() {
+        if (updating_ui_) return;
+        if (processed_ && event_result_) calculateEvents();
+    };
+    connect(ev_ds_enable_chk_, &QCheckBox::toggled, this, [this, recalc_events_if_ready](bool on) {
+        ev_ds_mode_combo_->setEnabled(on);
+        ev_ds_val_spin_->setEnabled(on);
+        recalc_events_if_ready();
+    });
+    connect(ev_smooth_s_spin_, &QDoubleSpinBox::editingFinished, this, recalc_events_if_ready);
+    connect(ev_ds_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [recalc_events_if_ready](int) { recalc_events_if_ready(); });
+    connect(ev_ds_val_spin_, &QDoubleSpinBox::editingFinished, this, recalc_events_if_ready);
 
     calc_ev_btn_ = new QPushButton("Calculate Event dF/F0 && Z-score", p_grp);
     calc_ev_btn_->setProperty("primary", true);
@@ -1121,12 +1189,20 @@ void PageSingleTrace::clearSession() {
     processed_.reset();
     normalized_.reset();
     event_result_.reset();
+    pending_auto_events_ = false;
+    pending_event_signals_.clear();
+    pending_event_markers_.clear();
+    pending_export_folder_name_.clear();
     fit_cache_.clear();
     valid_range_applied_ = false;
     bleaching_applied_ = false;
     motion_applied_ = false;
     show_offset_f0_guides_ = false;
     auto_offset_f0_.clear();
+    if (load_saved_btn_) {
+        load_saved_btn_->setEnabled(false);
+        load_saved_btn_->setText("Load Saved Analysis...");
+    }
     if (plot_view_) plot_view_->canvas()->setPanels({});
 }
 
@@ -1135,7 +1211,9 @@ void PageSingleTrace::setSession(const SessionState& st) {
     clearSession();
     recording_ = st.recording;
     working_markers_ = st.working_markers;
+    if (raw_working_markers_.empty()) raw_working_markers_ = st.working_markers;
     if (reset_raw_btn_) reset_raw_btn_->setEnabled(true);
+    if (load_saved_btn_) load_saved_btn_->setEnabled(true);
 
     fit_models_.clear();
     baseline_modes_.clear();
@@ -1144,6 +1222,12 @@ void PageSingleTrace::setSession(const SessionState& st) {
     fit_smoothing_s_.clear();
 
     double dur_min = recording_->time_min.empty() ? 0.0 : recording_->time_min.back();
+    QString restore_badge;
+    if (!st.restored_analysis_source.empty()) {
+        restore_badge = QString(" | Restored: %1").arg(QString::fromStdString(st.restored_analysis_source));
+    } else if (st.loaded_from_binary_cache) {
+        restore_badge = " | Restored from .aafpa cache";
+    }
     rec_banner_lbl_->setText(
         QString("Recording: %1 (%2) | %3 min @ %4 Hz | %5 markers%6")
             .arg(QString::fromStdString(recording_->folder.filename().string()))
@@ -1151,7 +1235,7 @@ void PageSingleTrace::setSession(const SessionState& st) {
             .arg(dur_min, 0, 'f', 2)
             .arg(recording_->sample_rate_hz, 0, 'f', 1)
             .arg(working_markers_.size())
-            .arg(st.loaded_from_binary_cache ? " | Restored from .aafpa cache" : ""));
+            .arg(restore_badge));
 
     ch_combo_->blockSignals(true);
     ch_combo_->clear();
@@ -1180,6 +1264,13 @@ void PageSingleTrace::setSession(const SessionState& st) {
         ev_pooled_chk_->setChecked(st.event_pooled_sd);
         int zmi = ev_zmode_combo_->findData(QString::fromStdString(st.event_z_mode));
         if (zmi >= 0) ev_zmode_combo_->setCurrentIndex(zmi);
+        ev_smooth_s_spin_->setValue(st.event_smooth_s);
+        ev_ds_enable_chk_->setChecked(st.event_downsample_enabled);
+        int edmi = ev_ds_mode_combo_->findData(QString::fromStdString(st.event_downsample_mode));
+        if (edmi >= 0) ev_ds_mode_combo_->setCurrentIndex(edmi);
+        ev_ds_val_spin_->setValue(st.event_downsample_value);
+        ev_ds_mode_combo_->setEnabled(st.event_downsample_enabled);
+        ev_ds_val_spin_->setEnabled(st.event_downsample_enabled);
         int cmi = ev_cmap_combo_->findData(QString::fromStdString(st.event_heatmap_cmap));
         if (cmi >= 0) ev_cmap_combo_->setCurrentIndex(cmi);
         ev_cscale_auto_chk_->setChecked(st.event_heatmap_auto);
@@ -1203,20 +1294,173 @@ void PageSingleTrace::setSession(const SessionState& st) {
             full_cfg.range_end_min = rec_t1;
             seed_cache_from_session_fits(st.saved_fits, *recording_, full_cfg, fit_cache_);
         }
+        pending_auto_events_ = st.event_has_result && !working_markers_.empty();
+        pending_event_signals_ = st.event_signal_keys;
+        pending_event_markers_ = st.event_marker_names;
+        pending_export_folder_name_ = st.restored_analysis_source;
     }
     updating_ui_ = false;
+    refreshSavedAnalysesButton();
 
     status_log_->clear();
-    appendStatus(st.loaded_from_binary_cache
-                     ? "Restored previous parameters & cached bleaching fits from AAFiberPhotometry_session.aafpa."
-                     : "Loaded recording. Configure parameters and click 'Apply Correction'.");
+    if (!st.restored_analysis_source.empty()) {
+        appendStatus(QString("Restored saved analysis parameters from %1 (editable & ready to re-export).")
+                         .arg(QString::fromStdString(st.restored_analysis_source)));
+    } else if (st.loaded_from_binary_cache) {
+        appendStatus("Restored previous parameters & cached bleaching fits from AAFiberPhotometry_session.aafpa.");
+    } else {
+        appendStatus("Loaded recording. Configure parameters and click 'Apply Correction'.");
+    }
 
     if (st.has_saved_config) {
         // Restoring from existing .aafpa cache does not need to immediately rewrite the identical cache file
-        suppress_next_persist_ = st.loaded_from_binary_cache;
+        suppress_next_persist_ = st.loaded_from_binary_cache && st.restored_analysis_source.empty();
         applyCorrection();
     } else {
         refreshPlotsForCurrentTab(false);
+    }
+}
+
+void PageSingleTrace::refreshSavedAnalysesButton() {
+    if (!load_saved_btn_) return;
+    if (!recording_ || recording_->folder.empty()) {
+        load_saved_btn_->setEnabled(false);
+        load_saved_btn_->setText("Load Saved Analysis...");
+        return;
+    }
+    load_saved_btn_->setEnabled(true);
+    auto list = discover_saved_analyses(recording_->folder);
+    if (!list.empty()) {
+        load_saved_btn_->setText(QString("Load Saved Analysis (%1)...").arg(list.size()));
+    } else {
+        load_saved_btn_->setText("Load Saved Analysis...");
+    }
+}
+
+void PageSingleTrace::openLoadSavedAnalysisDialog() {
+    if (!recording_) {
+        QMessageBox::information(this, "No Recording", "Load a recording in Step 1 (Data Input) first.");
+        return;
+    }
+
+    auto summaries = discover_saved_analyses(recording_->folder);
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Load Saved Analysis — View, Edit & Re-Save");
+    dlg.resize(840, 500);
+    auto* root = new QVBoxLayout(&dlg);
+    root->setSpacing(8);
+
+    auto* desc = new QLabel(
+        QString("Saved analyses found in: %1\nSelect a record below (or browse any analysis_params.json) to restore all Data QC, Markers, Fit, Valid Range, Motion Correction, Full-Trace, and Event parameters.")
+            .arg(QString::fromStdString(get_analysis_directory(recording_->folder).string())),
+        &dlg);
+    desc->setWordWrap(true);
+    desc->setProperty("pageDesc", true);
+    root->addWidget(desc);
+
+    auto* tbl = new QTableWidget(static_cast<int>(summaries.size()), 6, &dlg);
+    tbl->setHorizontalHeaderLabels({"Output Folder", "Channel", "Signal / Mode", "Events", "Data QC", "Saved Time"});
+    tbl->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    tbl->horizontalHeader()->setStretchLastSection(true);
+    tbl->setColumnWidth(0, 240);
+    tbl->setColumnWidth(1, 70);
+    tbl->setColumnWidth(2, 165);
+    tbl->setColumnWidth(3, 120);
+    tbl->setColumnWidth(4, 68);
+    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tbl->setSelectionMode(QAbstractItemView::SingleSelection);
+    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tbl->setAlternatingRowColors(true);
+
+    for (size_t i = 0; i < summaries.size(); ++i) {
+        const auto& s = summaries[i];
+        QString sig_txt = QString("%1 nm / %2 (%3)")
+                              .arg(QString::fromStdString(s.analysis_wavelength.empty() ? "?" : s.analysis_wavelength),
+                                   QString::fromStdString(s.reference_wavelength.empty() ? "None" : s.reference_wavelength),
+                                   QString::fromStdString(s.combine_mode));
+        QStringList evl;
+        for (const auto& e : s.events) evl << QString::fromStdString(e);
+        tbl->setItem(static_cast<int>(i), 0, new QTableWidgetItem(QString::fromStdString(s.folder_name)));
+        tbl->setItem(static_cast<int>(i), 1, new QTableWidgetItem(QString::fromStdString(s.channel.empty() ? "-" : s.channel)));
+        tbl->setItem(static_cast<int>(i), 2, new QTableWidgetItem(sig_txt));
+        tbl->setItem(static_cast<int>(i), 3, new QTableWidgetItem(evl.isEmpty() ? "-" : evl.join(", ")));
+        tbl->setItem(static_cast<int>(i), 4, new QTableWidgetItem(s.has_qc ? "Yes" : "No"));
+        tbl->setItem(static_cast<int>(i), 5, new QTableWidgetItem(QString::fromStdString(s.export_time)));
+    }
+    if (!summaries.empty()) tbl->selectRow(0);
+    root->addWidget(tbl, 1);
+
+    auto* detail_lbl = new QLabel(
+        summaries.empty()
+            ? "No exported analysis_params.json detected in this recording's -Analysis folder yet. Use 'Browse JSON...' to pick one manually."
+            : "Double-click a row or click 'Load Selected Analysis' to restore and display its results.",
+        &dlg);
+    detail_lbl->setWordWrap(true);
+    detail_lbl->setProperty("pageDesc", true);
+    root->addWidget(detail_lbl);
+
+    std::filesystem::path chosen_json;
+    auto* brow = new QHBoxLayout();
+    auto* browse_btn = new QPushButton("Browse analysis_params.json...", &dlg);
+    auto* load_btn = new QPushButton("Load Selected Analysis", &dlg);
+    load_btn->setProperty("primary", true);
+    load_btn->setEnabled(!summaries.empty());
+    auto* cancel_btn = new QPushButton("Cancel", &dlg);
+    brow->addWidget(browse_btn);
+    brow->addStretch(1);
+    brow->addWidget(load_btn);
+    brow->addWidget(cancel_btn);
+    root->addLayout(brow);
+
+    connect(tbl, &QTableWidget::itemSelectionChanged, &dlg, [&]() {
+        auto rows = tbl->selectionModel()->selectedRows();
+        load_btn->setEnabled(!rows.isEmpty());
+        if (!rows.isEmpty()) {
+            int r = rows.first().row();
+            if (r >= 0 && r < static_cast<int>(summaries.size())) {
+                const auto& s = summaries[static_cast<size_t>(r)];
+                detail_lbl->setText(
+                    QString("File: %1  |  Snapshot: %2")
+                        .arg(QString::fromStdString(s.json_path.string()),
+                             s.has_full_snapshot ? "Full parameters (Fit + QC + Trace + Events)" : "Basic v1.0 metadata (Channel, Offsets, F0, Valid Range, Events)"));
+            }
+        }
+    });
+    connect(tbl, &QTableWidget::doubleClicked, &dlg, [&](const QModelIndex& idx) {
+        if (idx.row() >= 0 && idx.row() < static_cast<int>(summaries.size())) {
+            chosen_json = summaries[static_cast<size_t>(idx.row())].json_path;
+            dlg.accept();
+        }
+    });
+    connect(load_btn, &QPushButton::clicked, &dlg, [&]() {
+        auto rows = tbl->selectionModel()->selectedRows();
+        if (!rows.isEmpty()) {
+            int r = rows.first().row();
+            if (r >= 0 && r < static_cast<int>(summaries.size())) {
+                chosen_json = summaries[static_cast<size_t>(r)].json_path;
+                dlg.accept();
+            }
+        }
+    });
+    connect(browse_btn, &QPushButton::clicked, &dlg, [&]() {
+        QString start_dir = QString::fromStdString(get_analysis_directory(recording_->folder).string());
+        QString fp = QFileDialog::getOpenFileName(&dlg, "Select Saved Analysis JSON", start_dir,
+                                                  "Analysis JSON (analysis_params.json parameters_and_marker_edits.json *.json)");
+        if (!fp.isEmpty()) {
+            chosen_json = std::filesystem::path(fp.toStdString());
+            dlg.accept();
+        }
+    });
+    connect(cancel_btn, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted || chosen_json.empty()) return;
+
+    try {
+        auto loaded = load_saved_rwd_analysis(chosen_json, *recording_);
+        emit savedAnalysisLoaded(loaded);
+    } catch (const std::exception& e) {
+        QMessageBox::critical(this, "Failed to Load Saved Analysis", e.what());
     }
 }
 
@@ -1242,14 +1486,17 @@ void PageSingleTrace::rebuildChannelControls() {
     auto it = recording_->channel_wavelengths.find(ch);
     std::vector<std::string> wls = (it != recording_->channel_wavelengths.end()) ? it->second : std::vector<std::string>{};
 
-    // Clear old wavelength rows
+    // Clear old wavelength rows safely (block signals so focus-out editingFinished never fires mid-teardown)
+    wl_rows_.clear();
     auto* lay = qobject_cast<QVBoxLayout*>(wl_rows_host_->layout());
     while (lay->count() > 0) {
         QLayoutItem* item = lay->takeAt(0);
-        if (item->widget()) delete item->widget();
+        if (item->widget()) {
+            for (auto* sb : item->widget()->findChildren<QDoubleSpinBox*>()) sb->blockSignals(true);
+            delete item->widget();
+        }
         delete item;
     }
-    wl_rows_.clear();
 
     for (const auto& wl : wls) {
         auto* row_w = new QWidget(wl_rows_host_);
@@ -1258,7 +1505,7 @@ void PageSingleTrace::rebuildChannelControls() {
         g->setSpacing(4);
 
         auto* wl_lbl = new QLabel(QString("<b>%1 nm</b>").arg(QString::fromStdString(wl)), row_w);
-        wl_lbl->setFixedWidth(44);
+        wl_lbl->setFixedWidth(50);
         g->addWidget(wl_lbl, 0, 0);
 
         auto* off_lbl = new QLabel("Offset:", row_w);
@@ -1288,6 +1535,7 @@ void PageSingleTrace::rebuildChannelControls() {
         g->addWidget(base_spin, 0, 4);
 
         auto update_guide = [this, wl, off_spin, base_spin]() {
+            if (updating_ui_ || !wl_rows_.count(wl)) return;
             if (show_offset_f0_guides_) {
                 auto_offset_f0_[wl].offset = off_spin->value();
                 auto_offset_f0_[wl].f0 = base_spin->value();
@@ -1298,7 +1546,7 @@ void PageSingleTrace::rebuildChannelControls() {
         connect(base_spin, &QDoubleSpinBox::editingFinished, this, update_guide);
 
         auto* fit_btn = new QPushButton("Fit...", row_w);
-        fit_btn->setFixedWidth(52);
+        fit_btn->setFixedWidth(60);
         QString qwl = QString::fromStdString(wl);
         connect(fit_btn, &QPushButton::clicked, this, [this, qwl]() { openFitDialog(qwl); });
         g->addWidget(fit_btn, 0, 5);
@@ -1446,15 +1694,19 @@ void PageSingleTrace::applyBleachingCorrection() {
     RwdRecording rec_copy = *recording_;
     auto markers_copy = working_markers_;
 
-    auto* watcher = new QFutureWatcher<RwdProcessedData>(this);
-    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher, gen]() {
+    auto* watcher = new QFutureWatcher<AsyncProcessedOutcome>(this);
+    connect(watcher, &QFutureWatcher<AsyncProcessedOutcome>::finished, this, [this, watcher, gen]() {
         if (gen != async_gen_) {
             watcher->deleteLater();
             return;
         }
         setFitBusy(false);
         try {
-            full_processed_ = watcher->result();
+            auto outcome = watcher->result();
+            if (!outcome.error.empty() || !outcome.data.has_value()) {
+                throw std::runtime_error(outcome.error.empty() ? "Bleaching correction failed." : outcome.error);
+            }
+            full_processed_ = std::move(*outcome.data);
             if (valid_range_applied_) {
                 processed_ = crop_processed_data(*full_processed_, applied_range_start_min_, applied_range_end_min_);
             } else {
@@ -1481,8 +1733,16 @@ void PageSingleTrace::applyBleachingCorrection() {
         watcher->deleteLater();
     });
 
-    watcher->setFuture(QtConcurrent::run([this, rec_copy, full_cfg, markers_copy]() {
-        return process_rwd_data(rec_copy, full_cfg, markers_copy, &fit_cache_, &cancel_flag_);
+    watcher->setFuture(QtConcurrent::run([this, rec_copy, full_cfg, markers_copy]() -> AsyncProcessedOutcome {
+        AsyncProcessedOutcome out;
+        try {
+            out.data = process_rwd_data(rec_copy, full_cfg, markers_copy, &fit_cache_, &cancel_flag_);
+        } catch (const std::exception& e) {
+            out.error = e.what();
+        } catch (...) {
+            out.error = "Unknown error during bleaching correction.";
+        }
+        return out;
     }));
 }
 
@@ -1690,6 +1950,15 @@ void PageSingleTrace::openFitDialog(const QString& wl) {
     if (cit == recording_->columns.end()) return;
 
     auto cfg = readProcessingConfigFromUi();
+    if (cfg.fitting_baselines[wls] <= cfg.offsets[wls] + 1e-6) {
+        QMessageBox::warning(
+            this, "Invalid Offset / F0",
+            QString("For %1 nm, F0 (%2) must be greater than Offset (%3) before opening Fit configuration.")
+                .arg(wl)
+                .arg(cfg.fitting_baselines[wls], 0, 'f', 2)
+                .arg(cfg.offsets[wls], 0, 'f', 2));
+        return;
+    }
     // Always show the full recording in original recording time coordinates so
     // bleaching fit regions remain invariant to subsequent Valid Range cropping.
     const std::vector<double>& t_full = recording_->time_min;
@@ -1847,6 +2116,19 @@ void PageSingleTrace::applyCorrection() {
         QMessageBox::information(this, "No Recording", "Load a recording in Step 1 (Data Input) first.");
         return;
     }
+    for (const auto& [wl, row] : wl_rows_) {
+        double off = row.offset_spin->value();
+        double f0 = row.baseline_spin->value();
+        if (f0 <= off + 1e-6) {
+            QMessageBox::warning(
+                this, "Invalid Offset / F0",
+                QString("For %1 nm, F0 (%2) must be greater than Offset (%3).")
+                    .arg(QString::fromStdString(wl))
+                    .arg(f0, 0, 'f', 2)
+                    .arg(off, 0, 'f', 2));
+            return;
+        }
+    }
     auto cfg = readProcessingConfigFromUi();
     if (cfg.range_end_min <= cfg.range_start_min) {
         QMessageBox::warning(this, "Invalid Range", "Valid Range End must be greater than Start.");
@@ -1874,15 +2156,19 @@ void PageSingleTrace::applyCorrection() {
     RwdRecording rec_copy = *recording_;
     auto markers_copy = working_markers_;
 
-    auto* watcher = new QFutureWatcher<RwdProcessedData>(this);
-    connect(watcher, &QFutureWatcher<RwdProcessedData>::finished, this, [this, watcher, gen, do_crop, crop_start, crop_end]() {
+    auto* watcher = new QFutureWatcher<AsyncProcessedOutcome>(this);
+    connect(watcher, &QFutureWatcher<AsyncProcessedOutcome>::finished, this, [this, watcher, gen, do_crop, crop_start, crop_end]() {
         if (gen != async_gen_) {
             watcher->deleteLater();
             return;
         }
         setFitBusy(false);
         try {
-            full_processed_ = watcher->result();
+            auto outcome = watcher->result();
+            if (!outcome.error.empty() || !outcome.data.has_value()) {
+                throw std::runtime_error(outcome.error.empty() ? "Correction failed." : outcome.error);
+            }
+            full_processed_ = std::move(*outcome.data);
             if (do_crop) {
                 valid_range_applied_ = true;
                 applied_range_start_min_ = crop_start;
@@ -1911,6 +2197,10 @@ void PageSingleTrace::applyCorrection() {
             }
 
             updateExportFolderName();
+            if (!pending_export_folder_name_.empty()) {
+                export_name_edit_->setText(QString::fromStdString(pending_export_folder_name_));
+                pending_export_folder_name_.clear();
+            }
             populateSignalSelector();
             populateMarkerSelectors();
 
@@ -1935,6 +2225,74 @@ void PageSingleTrace::applyCorrection() {
                 norm_summary_lbl_->setText(QString("Normalization note: %1").arg(ne.what()));
             }
 
+            // If restoring a saved analysis that included Event Analysis, restore Event selections & compute automatically!
+            if (pending_auto_events_) {
+                pending_auto_events_ = false;
+                if (!pending_event_signals_.empty()) {
+                    for (int i = 0; i < ev_signal_list_->count(); ++i) {
+                        auto* it = ev_signal_list_->item(i);
+                        std::string k = it->data(Qt::UserRole).toString().toStdString();
+                        bool want = std::find(pending_event_signals_.begin(), pending_event_signals_.end(), k) != pending_event_signals_.end();
+                        it->setSelected(want);
+                    }
+                }
+                if (!pending_event_markers_.empty()) {
+                    for (int i = 0; i < ev_marker_list_->count(); ++i) {
+                        auto* it = ev_marker_list_->item(i);
+                        int midx = it->data(Qt::UserRole).toInt();
+                        bool want = (midx >= 0 && midx < static_cast<int>(working_markers_.size()) &&
+                                     std::find(pending_event_markers_.begin(), pending_event_markers_.end(),
+                                               working_markers_[static_cast<size_t>(midx)].name) != pending_event_markers_.end());
+                        it->setSelected(want);
+                    }
+                }
+                pending_event_signals_.clear();
+                pending_event_markers_.clear();
+
+                // Compute events quietly without triggering redundant modal errors or double persist
+                bool saved_suppress = suppress_next_persist_;
+                suppress_next_persist_ = true;
+                if (!ev_marker_list_->selectedItems().isEmpty()) {
+                    try {
+                        RwdEventConfig ecfg;
+                        for (auto* item : ev_signal_list_->selectedItems()) {
+                            ecfg.signal_keys.push_back(item->data(Qt::UserRole).toString().toStdString());
+                        }
+                        if (ecfg.signal_keys.empty()) ecfg.signal_keys.push_back("MotionCorrected");
+                        for (auto* item : ev_marker_list_->selectedItems()) {
+                            int idx = item->data(Qt::UserRole).toInt();
+                            if (idx >= 0 && idx < static_cast<int>(working_markers_.size())) {
+                                ecfg.selected_markers.push_back(working_markers_[static_cast<size_t>(idx)]);
+                            }
+                        }
+                        double win_to_s = (ev_win_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+                        double base_to_s = (ev_base_unit_combo_->currentText() == "min") ? 60.0 : 1.0;
+                        ecfg.pre_seconds = ev_pre_spin_->value() * win_to_s;
+                        ecfg.post_seconds = ev_post_spin_->value() * win_to_s;
+                        ecfg.baseline_seconds = ev_base_spin_->value() * base_to_s;
+                        ecfg.pool_baseline_sd = ev_pooled_chk_->isChecked();
+                        ecfg.average_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
+                        ecfg.smooth_s = ev_smooth_s_spin_->value();
+                        ecfg.downsample_enabled = ev_ds_enable_chk_->isChecked();
+                        ecfg.downsample_mode = ev_ds_mode_combo_->currentData().toString().toStdString();
+                        ecfg.downsample_value = ev_ds_val_spin_->value();
+                        event_result_ = calculate_rwd_events(*processed_, ecfg);
+                        size_t n_trials = event_result_->signal_order.empty() ? 0 : event_result_->by_signal.at(event_result_->signal_order.front()).trials.size();
+                        ev_summary_lbl_->setText(
+                            QString("Restored %1 trial(s) across %2 signal(s) [-%3 s, +%4 s] (%5 pts).")
+                                .arg(n_trials)
+                                .arg(event_result_->signal_order.size())
+                                .arg(ecfg.pre_seconds, 0, 'f', 1)
+                                .arg(ecfg.post_seconds, 0, 'f', 1)
+                                .arg(event_result_->relative_time_s.size()));
+                        appendStatus("Auto-restored Event Analysis results in Tab 3 (Events).");
+                    } catch (const std::exception& ee) {
+                        appendStatus(QString("Event auto-restore note: %1").arg(ee.what()));
+                    }
+                }
+                suppress_next_persist_ = saved_suppress;
+            }
+
             refreshPlotsForCurrentTab(false);
             if (suppress_next_persist_) {
                 suppress_next_persist_ = false;
@@ -1948,17 +2306,25 @@ void PageSingleTrace::applyCorrection() {
         watcher->deleteLater();
     });
 
-    watcher->setFuture(QtConcurrent::run([this, rec_copy, full_cfg, cfg, markers_copy, do_crop, crop_start, crop_end]() {
-        auto full_res = process_rwd_data(rec_copy, full_cfg, markers_copy, &fit_cache_, &cancel_flag_);
-        recompute_motion_correction_in_place(
-            full_res,
-            do_crop ? crop_start : kNaN,
-            do_crop ? crop_end : kNaN,
-            cfg.analysis_wavelength,
-            cfg.reference_wavelength,
-            cfg.combine_mode,
-            &cancel_flag_);
-        return full_res;
+    watcher->setFuture(QtConcurrent::run([this, rec_copy, full_cfg, cfg, markers_copy, do_crop, crop_start, crop_end]() -> AsyncProcessedOutcome {
+        AsyncProcessedOutcome out;
+        try {
+            auto full_res = process_rwd_data(rec_copy, full_cfg, markers_copy, &fit_cache_, &cancel_flag_);
+            recompute_motion_correction_in_place(
+                full_res,
+                do_crop ? crop_start : kNaN,
+                do_crop ? crop_end : kNaN,
+                cfg.analysis_wavelength,
+                cfg.reference_wavelength,
+                cfg.combine_mode,
+                &cancel_flag_);
+            out.data = std::move(full_res);
+        } catch (const std::exception& e) {
+            out.error = e.what();
+        } catch (...) {
+            out.error = "Unknown error during bleaching & motion correction.";
+        }
+        return out;
     }));
 }
 
@@ -2045,6 +2411,10 @@ void PageSingleTrace::calculateEvents() {
     ecfg.baseline_seconds = ev_base_spin_->value() * base_to_s;
     ecfg.pool_baseline_sd = ev_pooled_chk_->isChecked();
     ecfg.average_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
+    ecfg.smooth_s = ev_smooth_s_spin_->value();
+    ecfg.downsample_enabled = ev_ds_enable_chk_->isChecked();
+    ecfg.downsample_mode = ev_ds_mode_combo_->currentData().toString().toStdString();
+    ecfg.downsample_value = ev_ds_val_spin_->value();
 
     try {
         event_result_ = calculate_rwd_events(*processed_, ecfg);
@@ -2052,12 +2422,21 @@ void PageSingleTrace::calculateEvents() {
         if (!event_result_->signal_order.empty()) {
             n_trials = event_result_->by_signal.at(event_result_->signal_order.front()).trials.size();
         }
+        QString post_note;
+        if (ecfg.smooth_s > 0.0) post_note += QString(" | Smooth %1 s").arg(ecfg.smooth_s, 0, 'f', 2);
+        if (ecfg.downsample_enabled) {
+            post_note += QString(" | DS %1 %2")
+                             .arg(ecfg.downsample_value, 0, 'f', 2)
+                             .arg(ecfg.downsample_mode == "seconds" ? "s" : "pts");
+        }
         ev_summary_lbl_->setText(
-            QString("Aligned %1 trial(s) across %2 signal(s) [-%3 s, +%4 s].")
+            QString("Aligned %1 trial(s) across %2 signal(s) [-%3 s, +%4 s] (%5 pts%6).")
                 .arg(n_trials)
                 .arg(event_result_->signal_order.size())
                 .arg(ecfg.pre_seconds, 0, 'f', 1)
-                .arg(ecfg.post_seconds, 0, 'f', 1));
+                .arg(ecfg.post_seconds, 0, 'f', 1)
+                .arg(event_result_->relative_time_s.size())
+                .arg(post_note));
         refreshPlotsForCurrentTab(false);
         emitSessionChanged();
     } catch (const std::exception& e) {
@@ -2092,6 +2471,7 @@ void PageSingleTrace::exportSelected() {
     opts.heatmap_vmin = ev_cmin_spin_->value();
     opts.heatmap_vmax = ev_cmax_spin_->value();
     opts.export_annotation = exp_annot_combo_->currentData().toString().toStdString();
+    opts.raw_working_markers = raw_working_markers_;
 
     saveExportPrefs();
 
@@ -2117,6 +2497,7 @@ void PageSingleTrace::exportSelected() {
         for (const auto& f : written) {
             export_log_->appendPlainText("  • " + QString::fromStdString(f));
         }
+        refreshSavedAnalysesButton();
         emitSessionChanged();
 
         QString file_preview;
@@ -2426,17 +2807,237 @@ std::vector<PlotPanelSpec> PageSingleTrace::buildEventPanels() {
     return panels;
 }
 
+std::vector<PlotPanelSpec> PageSingleTrace::buildExportPreviewPanels(const QString& full_unit, const QString& event_unit) {
+    std::vector<PlotPanelSpec> panels;
+    if (!recording_) return panels;
+
+    // 1. Full Trace preview (x_group = 0)
+    if (processed_) {
+        double zshift = (normalized_ && normalized_->config.zero_time_min.has_value())
+            ? *normalized_->config.zero_time_min
+            : processed_->zero_time_min;
+        std::vector<PlotVLine> mk_lines;
+        for (const auto& m : working_markers_) {
+            PlotVLine vl;
+            vl.x = m.time_min - zshift;
+            if (m.duration_s > 0.0) vl.x_end = vl.x + m.duration_s / 60.0;
+            vl.label = QString::fromStdString(m.name);
+            vl.color = QColor(239, 68, 68, 150);
+            mk_lines.push_back(vl);
+        }
+
+        const auto& t = normalized_ ? normalized_->relative_time_min : processed_->relative_time_min;
+        auto ncfg = readNormConfigFromUi();
+        auto stride = compute_display_stride_indices(t.size(), processed_->sample_rate_hz, ncfg);
+        auto pick = [&](const std::vector<double>& v, bool do_smooth) {
+            std::vector<double> src = do_smooth ? apply_display_smoothing(v, processed_->sample_rate_hz, ncfg.display_smooth_s) : v;
+            if (stride.size() == src.size()) return src;
+            std::vector<double> out;
+            out.reserve(stride.size());
+            for (size_t idx : stride) out.push_back(src[idx]);
+            return out;
+        };
+        auto t_ds = pick(t, false);
+        QString full_xlbl = QString("Time (%1)").arg(full_unit);
+
+        if (normalized_) {
+            PlotPanelSpec pd;
+            pd.title = QString("Full Trace — dF/F0 (%) — %1").arg(QString::fromStdString(processed_->analysis_label));
+            pd.x_label = full_xlbl;
+            pd.y_label = "dF/F0 (%)";
+            pd.vlines = mk_lines;
+            pd.x_group = 0;
+            pd.x_unit_override = full_unit;
+            PlotSeries sd;
+            sd.label = "dF/F0 (%)";
+            sd.x = t_ds;
+            sd.y = pick(normalized_->dff_percent, true);
+            sd.color = QColor(14, 165, 233);
+            sd.line_width = 1.6;
+            pd.series.push_back(std::move(sd));
+            rescale_panel_x_unit(pd, "min", full_unit);
+            panels.push_back(std::move(pd));
+
+            PlotPanelSpec pz;
+            pz.title = QString("Full Trace — Z-score — %1").arg(QString::fromStdString(processed_->analysis_label));
+            pz.x_label = full_xlbl;
+            pz.y_label = "Z-score";
+            pz.vlines = mk_lines;
+            pz.x_group = 0;
+            pz.x_unit_override = full_unit;
+            PlotSeries sz;
+            sz.label = "Z-score";
+            sz.x = t_ds;
+            sz.y = pick(normalized_->zscore, true);
+            sz.color = QColor(245, 158, 11);
+            sz.line_width = 1.6;
+            pz.series.push_back(std::move(sz));
+            rescale_panel_x_unit(pz, "min", full_unit);
+            panels.push_back(std::move(pz));
+        } else {
+            PlotPanelSpec pa;
+            pa.title = QString("Full Trace — %1").arg(QString::fromStdString(processed_->analysis_label));
+            pa.x_label = full_xlbl;
+            pa.y_label = "Fluorescence";
+            pa.vlines = mk_lines;
+            pa.x_group = 0;
+            pa.x_unit_override = full_unit;
+            PlotSeries sa;
+            sa.label = "MotionCorrected";
+            sa.x = t_ds;
+            sa.y = pick(processed_->analysis_trace, true);
+            sa.color = QColor(14, 165, 233);
+            sa.line_width = 1.7;
+            pa.series.push_back(std::move(sa));
+            rescale_panel_x_unit(pa, "min", full_unit);
+            panels.push_back(std::move(pa));
+        }
+    } else {
+        auto raw_panels = buildFitTracePanels();
+        for (auto& p : raw_panels) {
+            p.x_group = 0;
+            p.x_unit_override = full_unit;
+            p.x_label = QString("Time (%1)").arg(full_unit);
+            rescale_panel_x_unit(p, "min", full_unit);
+            panels.push_back(std::move(p));
+        }
+    }
+
+    // 2. Event Trace Average preview (x_group = 1)
+    if (event_result_ && !event_result_->signal_order.empty()) {
+        static const std::vector<QColor> kSigColors = {
+            QColor(14, 165, 233), QColor(16, 185, 129), QColor(124, 58, 237), QColor(239, 68, 68)
+        };
+        const auto& te = event_result_->relative_time_s;
+        const bool z_of_avg = (event_result_->config.average_z_mode == "z_of_mean_dff");
+        QString ev_xlbl = QString("Time from Event (%1)").arg(event_unit);
+
+        PlotVLine zero_l;
+        zero_l.x = 0.0;
+        zero_l.color = QColor(239, 68, 68, 185);
+        zero_l.label = "Event";
+
+        PlotShadedRegion base_reg;
+        base_reg.x0 = -event_result_->config.baseline_seconds;
+        base_reg.x1 = 0.0;
+        base_reg.color = QColor(14, 165, 233, 30);
+        base_reg.border_color = QColor(14, 165, 233, 120);
+        base_reg.label = "Base";
+
+        PlotPanelSpec ed;
+        ed.title = "Event Average — dF/F0 (%) (Mean ± SEM)";
+        ed.x_label = ev_xlbl;
+        ed.y_label = "dF/F0 (%)";
+        ed.x_group = 1;
+        ed.x_unit_override = event_unit;
+        ed.vlines.push_back(zero_l);
+        ed.regions.push_back(base_reg);
+
+        PlotPanelSpec ez;
+        ez.title = z_of_avg ? "Event Average — Z-score of Mean dF/F0" : "Event Average — Z-score (Mean ± SEM)";
+        ez.x_label = ev_xlbl;
+        ez.y_label = "Z-score";
+        ez.x_group = 1;
+        ez.x_unit_override = event_unit;
+        ez.vlines.push_back(zero_l);
+        ez.regions.push_back(base_reg);
+
+        bool any_trials = false;
+        for (size_t si = 0; si < event_result_->signal_order.size(); ++si) {
+            const auto& sig = event_result_->by_signal.at(event_result_->signal_order[si]);
+            if (sig.trials.empty()) continue;
+            any_trials = true;
+            QColor col = kSigColors[si % kSigColors.size()];
+            QString lbl = QString("%1 (n=%2)").arg(QString::fromStdString(sig.signal_label)).arg(sig.trials.size());
+
+            PlotSeries sd;
+            sd.label = lbl;
+            sd.x = te;
+            sd.y = sig.dff_mean;
+            sd.sem = sig.dff_sem;
+            sd.color = col;
+            sd.line_width = 2.0;
+            ed.series.push_back(std::move(sd));
+
+            PlotSeries sz;
+            sz.label = lbl;
+            sz.x = te;
+            sz.y = z_of_avg ? sig.zscore_of_average : sig.zscore_mean;
+            if (!z_of_avg) sz.sem = sig.zscore_sem;
+            sz.color = col;
+            sz.line_width = 2.0;
+            ez.series.push_back(std::move(sz));
+        }
+
+        if (any_trials) {
+            rescale_panel_x_unit(ed, "s", event_unit);
+            rescale_panel_x_unit(ez, "s", event_unit);
+            panels.push_back(std::move(ed));
+            panels.push_back(std::move(ez));
+        }
+    }
+
+    return panels;
+}
+
 void PageSingleTrace::refreshPlotsForCurrentTab(bool preserve_zoom) {
     int tab = tabs_->currentIndex();
-    if (tab == 2 && event_result_) {
-        plot_view_->canvas()->setXUnit("s");
-        x_unit_lbl_->setText("s");
-        plot_view_->canvas()->setPanels(buildEventPanels(), preserve_zoom);
-    } else {
-        plot_view_->canvas()->setXUnit("min");
-        x_unit_lbl_->setText("min");
-        plot_view_->canvas()->setPanels(buildFitTracePanels(), preserve_zoom);
+    const bool is_event_view = (tab == 2 && event_result_.has_value() && !event_result_->relative_time_s.empty());
+    const bool is_export_view = (tab == 3);
+
+    double full_span_s = 0.0;
+    if (normalized_ && normalized_->relative_time_s.size() >= 2) {
+        full_span_s = normalized_->relative_time_s.back() - normalized_->relative_time_s.front();
+    } else if (processed_ && processed_->relative_time_s.size() >= 2) {
+        full_span_s = processed_->relative_time_s.back() - processed_->relative_time_s.front();
+    } else if (valid_range_applied_) {
+        full_span_s = std::max(0.0, (applied_range_end_min_ - applied_range_start_min_) * 60.0);
+    } else if (recording_ && recording_->time_s.size() >= 2) {
+        full_span_s = recording_->time_s.back() - recording_->time_s.front();
     }
+    double ev_span_s = (event_result_ && event_result_->relative_time_s.size() >= 2)
+        ? (event_result_->relative_time_s.back() - event_result_->relative_time_s.front())
+        : 35.0;
+
+    QString mode = x_unit_combo_->currentData().toString();
+    QString full_auto_u = choose_auto_time_unit(full_span_s);
+    QString ev_auto_u = choose_auto_time_unit(ev_span_s);
+
+    QString target_u = is_event_view
+        ? ((mode == "auto") ? ev_auto_u : mode)
+        : ((mode == "auto") ? full_auto_u : mode);
+    QString full_u = (mode == "auto") ? full_auto_u : mode;
+    QString ev_u = (mode == "auto") ? ev_auto_u : mode;
+    x_unit_combo_->setItemText(0, QString("Auto (%1)").arg(is_event_view ? ev_auto_u : full_auto_u));
+
+    QString prev_u = active_x_unit_;
+    bool unit_changed = (target_u != prev_u);
+    auto [prev_l, prev_r] = plot_view_->canvas()->currentXRange();
+
+    std::vector<PlotPanelSpec> panels;
+    if (is_export_view) {
+        panels = buildExportPreviewPanels(full_u, ev_u);
+    } else {
+        const QString native_u = is_event_view ? "s" : "min";
+        panels = is_event_view ? buildEventPanels() : buildFitTracePanels();
+        QString x_lbl = is_event_view
+            ? QString("Time from Event (%1)").arg(target_u)
+            : QString("Time (%1)").arg(target_u);
+        for (auto& p : panels) {
+            rescale_panel_x_unit(p, native_u, target_u);
+            p.x_label = x_lbl;
+            p.x_unit_override = target_u;
+        }
+    }
+
+    active_x_unit_ = target_u;
+    plot_view_->canvas()->setXUnit(target_u);
+    plot_view_->canvas()->setPanels(panels, preserve_zoom && !unit_changed);
+    if (preserve_zoom && unit_changed && prev_r > prev_l && !is_export_view) {
+        double factor = time_unit_seconds_per_unit(prev_u) / time_unit_seconds_per_unit(target_u);
+        plot_view_->canvas()->setSharedXRange(prev_l * factor, prev_r * factor);
+    }
+
     auto [xmin, xmax] = plot_view_->canvas()->currentXRange();
     onPlotViewLimitsChanged(xmin, xmax);
     updateYSidebarPanels();
@@ -2446,7 +3047,7 @@ void PageSingleTrace::onPlotViewLimitsChanged(double xmin, double xmax) {
     syncing_x_footer_ = true;
     x_left_spin_->setValue(xmin);
     x_right_spin_->setValue(xmax);
-    x_span_spin_->setValue(std::max(0.05, xmax - xmin));
+    x_span_spin_->setValue(std::max(0.001, xmax - xmin));
     syncing_x_footer_ = false;
 }
 
@@ -2523,6 +3124,19 @@ SessionState PageSingleTrace::buildCurrentSessionState() const {
     st.event_base_s = ev_base_spin_->value() * base_to_s;
     st.event_pooled_sd = ev_pooled_chk_->isChecked();
     st.event_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
+    st.event_smooth_s = ev_smooth_s_spin_->value();
+    st.event_downsample_enabled = ev_ds_enable_chk_->isChecked();
+    st.event_downsample_mode = ev_ds_mode_combo_->currentData().toString().toStdString();
+    st.event_downsample_value = ev_ds_val_spin_->value();
+    st.event_has_result = event_result_.has_value();
+    if (event_result_) {
+        st.event_signal_keys = event_result_->config.signal_keys;
+        std::set<std::string> mn_set;
+        for (const auto& m : event_result_->config.selected_markers) {
+            if (!m.name.empty()) mn_set.insert(m.name);
+        }
+        st.event_marker_names.assign(mn_set.begin(), mn_set.end());
+    }
     st.event_heatmap_cmap = ev_cmap_combo_->currentData().toString().toStdString();
     st.event_heatmap_auto = ev_cscale_auto_chk_->isChecked();
     st.event_heatmap_vmin = ev_cmin_spin_->value();

@@ -100,7 +100,7 @@ PageDataInput::PageDataInput(QWidget* parent) : QWidget(parent) {
     next_marker_btn_ = new QPushButton("2. Marker Check ->");
     next_marker_btn_->setProperty("primary", true);
     next_marker_btn_->setEnabled(false);
-    next_trace_btn_ = new QPushButton("3. Single Trace ->");
+    next_trace_btn_ = new QPushButton("4. Single Trace ->");
     next_trace_btn_->setEnabled(false);
     navl->addWidget(next_marker_btn_, 1);
     navl->addWidget(next_trace_btn_, 1);
@@ -123,16 +123,27 @@ PageDataInput::PageDataInput(QWidget* parent) : QWidget(parent) {
     rlay->setContentsMargins(6, 0, 0, 0);
     rlay->setSpacing(6);
     auto* ptop = new QHBoxLayout();
-    auto* zhint = new QLabel("Wheel: Zoom X  |  Alt+Wheel: Zoom Y  |  Shift+Wheel: Scroll  |  Drag: Box Zoom  |  Double-Click: Reset");
+    auto* zhint = new QLabel("Wheel: Zoom X  |  Alt+Wheel: Zoom Y  |  Shift+Wheel: Scroll  |  Drag: Box Zoom  |  Dbl-Click: Reset");
     zhint->setProperty("pageDesc", true);
+    auto* x_u_lbl = new QLabel("X Unit:");
+    x_unit_combo_ = new QComboBox();
+    x_unit_combo_->addItem("Auto", "auto");
+    x_unit_combo_->addItem("s", "s");
+    x_unit_combo_->addItem("min", "min");
+    x_unit_combo_->addItem("h", "h");
+    x_unit_combo_->setFixedWidth(112);
     auto* reset_btn = new QPushButton("Reset View");
     ptop->addWidget(zhint, 1);
+    ptop->addSpacing(8);
+    ptop->addWidget(x_u_lbl);
+    ptop->addWidget(x_unit_combo_);
     ptop->addWidget(reset_btn);
     rlay->addLayout(ptop);
 
     plot_view_ = new ScrollablePlotView();
     plot_view_->canvas()->setXUnit("min");
     rlay->addWidget(plot_view_, 1);
+    connect(x_unit_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &PageDataInput::onXUnitChanged);
     connect(reset_btn, &QPushButton::clicked, plot_view_->canvas(), &SciPlotCanvas::restoreInitialView);
 
     splitter->addWidget(right_w);
@@ -242,9 +253,22 @@ void PageDataInput::displaySessionSummary(const SessionState& st) {
         ch_info += ")  ";
     }
     double dur_min = rec.time_min.empty() ? 0.0 : (rec.time_min.back() - rec.time_min.front());
-    QString cache_note = st.loaded_from_binary_cache
-        ? QString("<span style='color:#0D9488;font-weight:700;'>Restored from binary cache (%1 ms)</span>").arg(st.load_elapsed_ms, 0, 'f', 0)
-        : QString("Loaded from raw source (%1 ms) & saved binary cache").arg(st.load_elapsed_ms, 0, 'f', 0);
+    auto saved_list = discover_saved_analyses(rec.folder);
+    QString cache_note;
+    if (!st.restored_analysis_source.empty()) {
+        cache_note = QString("<span style='color:#0D9488;font-weight:700;'>Auto-restored saved analysis: %1 (%2 ms)</span>")
+                         .arg(QString::fromStdString(st.restored_analysis_source))
+                         .arg(st.load_elapsed_ms, 0, 'f', 0);
+    } else if (st.loaded_from_binary_cache) {
+        cache_note = QString("<span style='color:#0D9488;font-weight:700;'>Restored from binary cache (%1 ms)</span>")
+                         .arg(st.load_elapsed_ms, 0, 'f', 0);
+    } else {
+        cache_note = QString("Loaded from raw source (%1 ms) & saved binary cache").arg(st.load_elapsed_ms, 0, 'f', 0);
+    }
+    QString saved_note = saved_list.empty()
+        ? "None yet"
+        : QString("<span style='color:#0D9488;font-weight:600;'>%1 saved export(s) detected</span> (switch/inspect in Step 4)")
+              .arg(saved_list.size());
 
     summary_lbl_->setText(QString(
         "<b>Folder:</b> %1<br>"
@@ -252,7 +276,7 @@ void PageDataInput::displaySessionSummary(const SessionState& st) {
         "<b>Status:</b> %3<br>"
         "<b>Samples:</b> %4 &nbsp;|&nbsp; <b>Duration:</b> %5 min &nbsp;|&nbsp; <b>Rate:</b> %6 Hz<br>"
         "<b>Channels:</b> %7<br>"
-        "<b>Working Markers:</b> %8")
+        "<b>Working Markers:</b> %8 &nbsp;|&nbsp; <b>Saved Analyses:</b> %9")
         .arg(QString::fromStdString(rec.folder.filename().string()),
              QString::fromStdString(rec.source_type),
              cache_note)
@@ -260,11 +284,18 @@ void PageDataInput::displaySessionSummary(const SessionState& st) {
         .arg(dur_min, 0, 'f', 2)
         .arg(rec.sample_rate_hz, 0, 'f', 2)
         .arg(ch_info)
-        .arg(st.working_markers.size()));
+        .arg(st.working_markers.size())
+        .arg(saved_note));
 
     for (const auto& w : rec.warnings) log_view_->appendPlainText("[INFO] " + QString::fromStdString(w));
 
     // Preview raw channels
+    data_span_s_ = rec.time_s.empty() ? 0.0 : (rec.time_s.back() - rec.time_s.front());
+    QString mode = x_unit_combo_->currentData().toString();
+    QString target_u = (mode == "auto") ? choose_auto_time_unit(data_span_s_) : mode;
+    x_unit_combo_->setItemText(0, QString("Auto (%1)").arg(choose_auto_time_unit(data_span_s_)));
+    active_x_unit_ = target_u;
+
     std::vector<PlotPanelSpec> panels;
     for (const auto& ch : rec.channel_names) {
         for (const auto& wl : rec.channel_wavelengths.at(ch)) {
@@ -279,11 +310,31 @@ void PageDataInput::displaySessionSummary(const SessionState& st) {
                 vl.color = QColor(239, 68, 68, 150); vl.line_width = 1.0;
                 p.vlines.push_back(vl);
             }
+            rescale_panel_x_unit(p, "min", target_u);
             panels.push_back(std::move(p));
         }
     }
-    if (!panels.empty()) panels.back().x_label = "Time (min)";
+    if (!panels.empty()) panels.back().x_label = QString("Time (%1)").arg(target_u);
+    plot_view_->canvas()->setXUnit(target_u);
     plot_view_->canvas()->setPanels(panels);
+}
+
+void PageDataInput::onXUnitChanged() {
+    auto panels = plot_view_->canvas()->panels();
+    if (panels.empty()) return;
+    QString mode = x_unit_combo_->currentData().toString();
+    QString target_u = (mode == "auto") ? choose_auto_time_unit(data_span_s_) : mode;
+    if (target_u == active_x_unit_) return;
+    double factor = time_unit_seconds_per_unit(active_x_unit_) / time_unit_seconds_per_unit(target_u);
+    auto [cur_l, cur_r] = plot_view_->canvas()->currentXRange();
+    for (auto& p : panels) rescale_panel_x_unit(p, active_x_unit_, target_u);
+    panels.back().x_label = QString("Time (%1)").arg(target_u);
+    active_x_unit_ = target_u;
+    plot_view_->canvas()->setXUnit(target_u);
+    plot_view_->canvas()->setPanels(panels, false);
+    if (cur_r > cur_l) {
+        plot_view_->canvas()->setSharedXRange(cur_l * factor, cur_r * factor);
+    }
 }
 
 void PageDataInput::exportInperCsvs() {

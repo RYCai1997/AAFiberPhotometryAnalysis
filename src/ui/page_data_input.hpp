@@ -3,6 +3,7 @@
 #include "core/fiber_pretreatment.hpp"
 #include "plotting/sci_plot_widget.hpp"
 
+#include <QComboBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -35,6 +36,7 @@ private slots:
 
 private:
     void setBusy(bool busy);
+    void onXUnitChanged();
 
     QLineEdit* path_edit_ = nullptr;
     QPushButton* load_btn_ = nullptr;
@@ -47,7 +49,10 @@ private:
 
     QLabel* summary_lbl_ = nullptr;
     QPlainTextEdit* log_view_ = nullptr;
+    QComboBox* x_unit_combo_ = nullptr;
     ScrollablePlotView* plot_view_ = nullptr;
+    QString active_x_unit_ = "min";
+    double data_span_s_ = 0.0;
 
     std::atomic<bool> cancel_flag_{false};
     uint64_t load_gen_ = 0;

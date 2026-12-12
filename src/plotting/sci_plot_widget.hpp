@@ -1,10 +1,12 @@
 #pragma once
 
 #include <QColor>
+#include <QPixmap>
 #include <QScrollArea>
 #include <QString>
 #include <QWidget>
 
+#include <cmath>
 #include <optional>
 #include <set>
 #include <string>
@@ -12,6 +14,20 @@
 #include <vector>
 
 namespace aaplot {
+
+// Auto-select readable time unit using the <= 120 threshold:
+// <= 120 s -> "s", <= 120 min (7200 s) -> "min", > 120 min -> "h".
+inline QString choose_auto_time_unit(double span_seconds) {
+    if (!std::isfinite(span_seconds) || span_seconds <= 120.0) return "s";
+    if (span_seconds <= 7200.0) return "min";
+    return "h";
+}
+
+inline double time_unit_seconds_per_unit(const QString& unit) {
+    if (unit == "h") return 3600.0;
+    if (unit == "min") return 60.0;
+    return 1.0;
+}
 
 struct PlotSeries {
     QString label;
@@ -87,7 +103,32 @@ struct PlotPanelSpec {
     bool transparent_bg = false;
     int min_height_px = 175;
     double aspect_ratio = 0.0; // If > 0 (e.g. 4.0/3.0), centers plot area with this W/H aspect ratio
+    int x_group = 0;           // Panels sharing x_group share X bounds/zoom/pan (e.g. 0 = Full Trace, 1 = Event Avg)
+    QString x_unit_override;   // Optional per-panel X unit label for hover readout (falls back to style_.x_unit_suffix)
 };
+
+// Rescale all X-axis coordinates in a PlotPanelSpec from one time unit ("s"/"min"/"h") to another.
+inline void rescale_panel_x_unit(PlotPanelSpec& p, const QString& from_unit, const QString& to_unit) {
+    double factor = time_unit_seconds_per_unit(from_unit) / time_unit_seconds_per_unit(to_unit);
+    if (std::abs(factor - 1.0) <= 1e-12) return;
+    for (auto& s : p.series) {
+        for (double& x : s.x) x *= factor;
+    }
+    for (auto& vl : p.vlines) {
+        vl.x *= factor;
+        vl.x_end *= factor;
+    }
+    for (auto& rg : p.regions) {
+        rg.x0 *= factor;
+        rg.x1 *= factor;
+    }
+    if (p.heatmap.enabled) {
+        for (double& x : p.heatmap.x_axis) x *= factor;
+    }
+    if (p.x_min.has_value()) *p.x_min *= factor;
+    if (p.x_max.has_value()) *p.x_max *= factor;
+    if (p.x_tick_step.has_value()) *p.x_tick_step *= factor;
+}
 
 struct PlotRenderStyle {
     bool dark_mode = false;
@@ -137,9 +178,11 @@ public:
     const PlotRenderStyle& renderStyle() const { return style_; }
     void setLineWidthScale(double scale);
     void setSharedXRange(double xmin, double xmax);
+    void setGroupXRange(int x_group, double xmin, double xmax);
     void setPanelYRange(int panel_idx, double ymin, double ymax);
     void autoScaleAllY();
     void restoreInitialView();
+    QString panelXUnit(int panel_idx) const;
 
     // Interactive region selection (FitDialog)
     void setRegionEditEnabled(bool enabled);
@@ -185,6 +228,8 @@ protected:
 private:
     void computeAutoBounds(bool reset_initial);
     void updateCanvasMinSize();
+    void invalidateBaseCache();
+    void ensureBaseCache();
     int hitPanel(const QPointF& pos) const;
     int hitMarker(int panel_idx, double sx) const;
     double screenToDataX(int p, double sx) const;
@@ -197,7 +242,14 @@ private:
     PlotRenderStyle style_;
     double line_width_scale_ = 1.0;
 
+    // Offscreen HiDPI pixmap cache for zero-lag hover crosshair & box-zoom overlay
+    QPixmap base_cache_;
+    bool base_cache_dirty_ = true;
+    QSize base_cache_logical_size_;
+    qreal base_cache_dpr_ = 0.0;
+
     double init_xmin_ = 0.0, init_xmax_ = 1.0;
+    std::vector<std::pair<double, double>> init_x_;
     std::vector<std::pair<double, double>> init_y_;
 
     enum class DragMode { None, BoxZoom, MarkerBoxSelect, PanX, PanY, RegionMove, RegionLeft, RegionRight };

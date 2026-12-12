@@ -798,6 +798,25 @@ void save_session_binary(const std::filesystem::path& session_file, const Sessio
     hdr["original_markers"] = markers_to_j(state.recording.original_markers);
     hdr["working_markers"] = markers_to_j(state.working_markers);
 
+    nlohmann::json j_art = nlohmann::json::array();
+    for (const auto& a : state.qc_config.artifact_removals) {
+        j_art.push_back({{"start_min", a.start_min}, {"end_min", a.end_min}, {"note", a.note}});
+    }
+    nlohmann::json j_jmp = nlohmann::json::array();
+    for (const auto& j : state.qc_config.jump_corrections) {
+        j_jmp.push_back({
+            {"channel", j.channel},
+            {"wavelength", j.wavelength},
+            {"baseline_start_min", j.baseline_start_min},
+            {"baseline_end_min", j.baseline_end_min},
+            {"jump_start_min", j.jump_start_min},
+            {"jump_end_min", j.jump_end_min},
+            {"apply_to_end", j.apply_to_end},
+            {"note", j.note}
+        });
+    }
+    hdr["data_qc"] = {{"artifact_removals", j_art}, {"jump_corrections", j_jmp}};
+
     hdr["has_saved_config"] = state.has_saved_config;
     hdr["processing_config"] = processing_config_to_json(state.processing_config);
     hdr["norm_config"] = {
@@ -812,6 +831,13 @@ void save_session_binary(const std::filesystem::path& session_file, const Sessio
     hdr["event_settings"] = {
         {"pre_s", state.event_pre_s}, {"post_s", state.event_post_s}, {"base_s", state.event_base_s},
         {"pooled_sd", state.event_pooled_sd}, {"z_mode", state.event_z_mode},
+        {"smooth_s", state.event_smooth_s},
+        {"downsample_enabled", state.event_downsample_enabled},
+        {"downsample_mode", state.event_downsample_mode},
+        {"downsample_value", state.event_downsample_value},
+        {"has_result", state.event_has_result},
+        {"signal_keys", state.event_signal_keys},
+        {"marker_names", state.event_marker_names},
         {"heatmap_cmap", state.event_heatmap_cmap}, {"heatmap_auto", state.event_heatmap_auto},
         {"heatmap_vmin", state.event_heatmap_vmin}, {"heatmap_vmax", state.event_heatmap_vmax}
     };
@@ -969,6 +995,34 @@ std::optional<SessionState> load_session_binary(const std::filesystem::path& ses
     }
 
     st.has_saved_config = hdr.value("has_saved_config", false);
+    if (hdr.contains("data_qc") && hdr["data_qc"].is_object()) {
+        const auto& dq = hdr["data_qc"];
+        if (dq.contains("artifact_removals") && dq["artifact_removals"].is_array()) {
+            for (const auto& ja : dq["artifact_removals"]) {
+                ArtifactRemoveInterval a;
+                a.start_min = ja.value("start_min", 0.0);
+                a.end_min = ja.value("end_min", 0.0);
+                a.note = ja.value("note", std::string{});
+                if (std::isfinite(a.start_min) && std::isfinite(a.end_min) && a.end_min > a.start_min) {
+                    st.qc_config.artifact_removals.push_back(std::move(a));
+                }
+            }
+        }
+        if (dq.contains("jump_corrections") && dq["jump_corrections"].is_array()) {
+            for (const auto& jj : dq["jump_corrections"]) {
+                SignalJumpCorrection jc;
+                jc.channel = jj.value("channel", std::string("All"));
+                jc.wavelength = jj.value("wavelength", std::string("All"));
+                jc.baseline_start_min = jj.value("baseline_start_min", 0.0);
+                jc.baseline_end_min = jj.value("baseline_end_min", 0.0);
+                jc.jump_start_min = jj.value("jump_start_min", 0.0);
+                jc.jump_end_min = jj.value("jump_end_min", 0.0);
+                jc.apply_to_end = jj.value("apply_to_end", false);
+                jc.note = jj.value("note", std::string{});
+                st.qc_config.jump_corrections.push_back(std::move(jc));
+            }
+        }
+    }
     if (hdr.contains("processing_config") && hdr["processing_config"].is_object()) {
         st.processing_config = processing_config_from_json(hdr["processing_config"], st.recording);
     }
@@ -989,6 +1043,17 @@ std::optional<SessionState> load_session_binary(const std::filesystem::path& ses
         st.event_base_s = es.value("base_s", 5.0);
         st.event_pooled_sd = es.value("pooled_sd", false);
         st.event_z_mode = es.value("z_mode", std::string("mean_of_trials"));
+        st.event_smooth_s = es.value("smooth_s", 0.0);
+        st.event_downsample_enabled = es.value("downsample_enabled", false);
+        st.event_downsample_mode = es.value("downsample_mode", std::string("points"));
+        st.event_downsample_value = es.value("downsample_value", 1.0);
+        st.event_has_result = es.value("has_result", false);
+        if (es.contains("signal_keys") && es["signal_keys"].is_array()) {
+            st.event_signal_keys = es["signal_keys"].get<std::vector<std::string>>();
+        }
+        if (es.contains("marker_names") && es["marker_names"].is_array()) {
+            st.event_marker_names = es["marker_names"].get<std::vector<std::string>>();
+        }
         st.event_heatmap_cmap = es.value("heatmap_cmap", std::string("bgy"));
         st.event_heatmap_auto = es.value("heatmap_auto", true);
         st.event_heatmap_vmin = es.value("heatmap_vmin", -5.0);
@@ -1050,6 +1115,17 @@ SessionState load_recording_session_auto(
         if (!found_sess.empty()) {
             std::string cur_fp = raw_src.empty() ? "" : compute_file_fingerprint(raw_src);
             if (auto cached = load_session_binary(found_sess, cur_fp)) {
+                // If binary cache has no saved analysis yet, check whether any exported analysis_params.json exists!
+                if (!cached->has_saved_config) {
+                    auto saved_list = discover_saved_analyses(folder);
+                    if (!saved_list.empty()) {
+                        try {
+                            auto loaded_a = load_saved_rwd_analysis(saved_list.front().json_path, cached->recording);
+                            apply_saved_analysis_to_session(*cached, loaded_a);
+                            if (log_cb) log_cb("Auto-imported saved analysis parameters from " + saved_list.front().folder_name + "/analysis_params.json.");
+                        } catch (...) {}
+                    }
+                }
                 auto t_end = std::chrono::steady_clock::now();
                 cached->load_elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
                 if (log_cb) log_cb("Restored session instantly from " + found_sess.string() +
@@ -1094,6 +1170,19 @@ SessionState load_recording_session_auto(
     }
     st.norm_config.baseline_start_min = st.recording.time_min.front();
     st.norm_config.baseline_end_min = std::min(st.recording.time_min.back(), st.recording.time_min.front() + 1.0);
+
+    // If this folder already contains exported analysis_params.json (e.g. copied from another PC or no .aafpa yet),
+    // automatically restore the latest saved analysis parameters!
+    if (!force_raw_reload) {
+        auto saved_list = discover_saved_analyses(folder);
+        if (!saved_list.empty()) {
+            try {
+                auto loaded_a = load_saved_rwd_analysis(saved_list.front().json_path, st.recording);
+                apply_saved_analysis_to_session(st, loaded_a);
+                if (log_cb) log_cb("Detected existing analysis in " + saved_list.front().folder_name + " — auto-imported parameters.");
+            } catch (...) {}
+        }
+    }
 
     // Save binary cache right after first raw load so subsequent opens are instant!
     try { save_session_binary(session_path, st); } catch (...) {}
@@ -1210,9 +1299,12 @@ BleachingFitResult fit_bleaching_channel(
     double noise = std::max(nan_mad(dyf, 1.4826), 1e-4 * spread);
     if (!(std::isfinite(noise) && noise > 0.0)) noise = 1.0;
 
-    std::vector<double> x_all(sel_idx.size()), y_all(sel_idx.size());
-    for (size_t i = 0; i < sel_idx.size(); ++i) { x_all[i] = x_shifted[sel_idx[i]]; y_all[i] = y_adj[sel_idx[i]]; }
-    double dur = std::max(x_all.back(), 1.0);
+    // Cap parametric LM polish to 12,000 uniformly sampled points for fast fitting on multi-hour recordings
+    // (2-5 smooth parameters are overdetermined by >2000x at 12k samples; fitted_curve is still evaluated on all total_n points!)
+    auto sub_polish = uniform_sample_indices(sel_idx.size(), 12000);
+    std::vector<double> x_all(sub_polish.size()), y_all(sub_polish.size());
+    for (size_t i = 0; i < sub_polish.size(); ++i) { x_all[i] = x_shifted[sel_idx[sub_polish[i]]]; y_all[i] = y_adj[sel_idx[sub_polish[i]]]; }
+    double dur = std::max(x_shifted[sel_idx.back()], 1.0);
     size_t edge = std::max<size_t>(5, yf.size() / 50);
     double y_start = nan_median(std::vector<double>(yf.begin(), yf.begin() + static_cast<ptrdiff_t>(edge)));
     double y_end = nan_median(std::vector<double>(yf.end() - static_cast<ptrdiff_t>(edge), yf.end()));
@@ -1344,12 +1436,16 @@ BleachingFitResult fit_bleaching_channel(
         for (size_t t = 0; t < std::min<size_t>(3, screened.size()); ++t) {
             LMResult lr = soft_l1_lm(fn_4k, screened[t].second, lb, ub, static_cast<int>(xf.size()), {noise, 1e-6, 1e-6, 1e-6, is_d ? 1200 : 800, cancel});
             if (lr.cancelled) throw std::runtime_error("Fitting cancelled.");
-            if (lr.cost < best4k.cost) best4k = std::move(lr);
+            if (lr.params.size() == param_k && std::isfinite(lr.cost) && lr.cost < best4k.cost) best4k = std::move(lr);
+        }
+        if (best4k.params.size() != param_k) {
+            best4k.params = (!screened.empty() && screened[0].second.size() == param_k) ? screened[0].second : starts.front();
         }
         auto fn_all = make_fn(x_all, y_all);
         LMResult fin = soft_l1_lm(fn_all, best4k.params, lb, ub, static_cast<int>(x_all.size()), {noise, 1e-6, 1e-6, 1e-6, is_d ? 2000 : 1200, cancel});
         if (fin.cancelled) throw std::runtime_error("Fitting cancelled.");
-        best_p = fin.params; converged = fin.converged || best4k.converged;
+        best_p = (fin.params.size() == param_k) ? fin.params : best4k.params;
+        converged = fin.converged || best4k.converged;
 
         if (!is_d) { out.constant = fixed ? f0 : best_p(0); out.amp1 = fixed ? best_p(0) : best_p(1); out.tau1 = fixed ? best_p(1) : best_p(2); }
         else {
@@ -1462,6 +1558,242 @@ ReferencePolarityReport check_reference_polarity(
         rep.summary = "Events show mixed polarity between analysis and reference channels.";
     }
     return rep;
+}
+
+// ============================================================================
+// Pre-Bleaching Data QC:
+//   Step 1: Artifact Removal (Excise & Splice + shift markers)
+//   Step 2: Signal Jump Correction (on post-splice timeline: subtract jump - baseline)
+// ============================================================================
+
+DataQcApplyResult apply_data_qc(
+    const RwdRecording& raw_rec,
+    const std::vector<RwdMarker>& raw_markers,
+    const RwdDataQcConfig& qc_cfg) {
+    DataQcApplyResult res;
+    res.recording = raw_rec;
+    res.working_markers = raw_markers;
+    res.recording.applied_qc = qc_cfg;
+
+    if (qc_cfg.empty() || raw_rec.time_min.empty()) {
+        return res;
+    }
+
+    const size_t n_raw = raw_rec.time_min.size();
+
+    // Step 1: Artifact Removal (excise specified intervals & seamlessly splice subsequent data)
+    std::vector<std::pair<double, double>> merged;
+    for (const auto& ar : qc_cfg.artifact_removals) {
+        double lo = std::min(ar.start_min, ar.end_min);
+        double hi = std::max(ar.start_min, ar.end_min);
+        if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
+            merged.emplace_back(lo, hi);
+        }
+    }
+    if (!merged.empty()) {
+        std::sort(merged.begin(), merged.end());
+        std::vector<std::pair<double, double>> coalesced;
+        for (const auto& iv : merged) {
+            if (coalesced.empty() || iv.first > coalesced.back().second) {
+                coalesced.push_back(iv);
+            } else {
+                coalesced.back().second = std::max(coalesced.back().second, iv.second);
+            }
+        }
+
+        auto is_removed = [&](double tm) {
+            for (const auto& [a, b] : coalesced) {
+                if (tm >= a && tm <= b) return true;
+            }
+            return false;
+        };
+
+        std::vector<size_t> kept_idx;
+        kept_idx.reserve(n_raw);
+        for (size_t i = 0; i < n_raw; ++i) {
+            if (!is_removed(raw_rec.time_min[i])) kept_idx.push_back(i);
+        }
+        if (kept_idx.size() < 20) {
+            throw std::runtime_error("Artifact removal leaves fewer than 20 samples.");
+        }
+        res.removed_samples = n_raw - kept_idx.size();
+
+        const double dt_s = 1.0 / std::max(raw_rec.sample_rate_hz, 0.1);
+        const size_t nk = kept_idx.size();
+        std::vector<double> new_t_s(nk), new_t_ms(nk), new_t_min(nk);
+        std::vector<double> orig_kept_t_s(nk);
+
+        new_t_s[0] = raw_rec.time_s[0];
+        orig_kept_t_s[0] = raw_rec.time_s[kept_idx[0]];
+        for (size_t k = 1; k < nk; ++k) {
+            size_t oi = kept_idx[k];
+            size_t pi = kept_idx[k - 1];
+            orig_kept_t_s[k] = raw_rec.time_s[oi];
+            if (oi == pi + 1) {
+                double step = raw_rec.time_s[oi] - raw_rec.time_s[pi];
+                new_t_s[k] = new_t_s[k - 1] + (step > 0.0 ? step : dt_s);
+            } else {
+                // Excised gap closed seamlessly with exact 1 nominal sample step
+                new_t_s[k] = new_t_s[k - 1] + dt_s;
+                res.splice_times_min.push_back(new_t_s[k] / 60.0);
+            }
+        }
+        for (size_t k = 0; k < nk; ++k) {
+            new_t_ms[k] = new_t_s[k] * 1000.0;
+            new_t_min[k] = new_t_s[k] / 60.0;
+        }
+
+        res.recording.time_s = std::move(new_t_s);
+        res.recording.time_ms = std::move(new_t_ms);
+        res.recording.time_min = std::move(new_t_min);
+
+        for (auto& [cname, vec] : res.recording.columns) {
+            if (vec.size() != n_raw) continue;
+            std::vector<double> spliced(nk);
+            for (size_t k = 0; k < nk; ++k) spliced[k] = vec[kept_idx[k]];
+            vec = std::move(spliced);
+        }
+
+        // Remap markers: preserve ALL markers!
+        // - Markers outside removed intervals shift with their surrounding data points.
+        // - Markers covered by a removed interval are relocated to the exact splice point where that interval was excised.
+        auto map_time_s = [&](double ts, bool* was_in_removed) -> double {
+            double tm = ts / 60.0;
+            bool in_rem = is_removed(tm);
+            if (was_in_removed) *was_in_removed = in_rem;
+            auto it = std::lower_bound(orig_kept_t_s.begin(), orig_kept_t_s.end(), ts);
+            if (in_rem) {
+                if (it == orig_kept_t_s.begin()) return res.recording.time_s.front();
+                if (it == orig_kept_t_s.end()) return res.recording.time_s.back();
+                size_t hi = static_cast<size_t>(it - orig_kept_t_s.begin());
+                return res.recording.time_s[hi];
+            }
+            if (it == orig_kept_t_s.begin()) {
+                double offset = orig_kept_t_s[0] - res.recording.time_s[0];
+                return std::max(0.0, ts - offset);
+            }
+            if (it == orig_kept_t_s.end()) {
+                double offset = orig_kept_t_s.back() - res.recording.time_s.back();
+                return std::max(0.0, ts - offset);
+            }
+            size_t hi = static_cast<size_t>(it - orig_kept_t_s.begin());
+            size_t lo = hi - 1;
+            if (kept_idx[hi] != kept_idx[lo] + 1) {
+                // ts lies strictly outside the removed interval in the tiny boundary margin next to lo or hi
+                double d_lo = std::abs(ts - orig_kept_t_s[lo]);
+                double d_hi = std::abs(orig_kept_t_s[hi] - ts);
+                size_t ref = (d_lo <= d_hi) ? lo : hi;
+                double offset = orig_kept_t_s[ref] - res.recording.time_s[ref];
+                return std::max(0.0, ts - offset);
+            }
+            double offset = orig_kept_t_s[lo] - res.recording.time_s[lo];
+            return std::max(0.0, ts - offset);
+        };
+
+        auto remap_marker_list = [&](const std::vector<RwdMarker>& src, size_t* relocated_cnt) {
+            std::vector<RwdMarker> out;
+            out.reserve(src.size());
+            for (const auto& m : src) {
+                bool start_in_rem = false;
+                double orig_start_s = m.time_min * 60.0;
+                double new_start_s = map_time_s(orig_start_s, &start_in_rem);
+                if (start_in_rem && relocated_cnt) ++(*relocated_cnt);
+
+                RwdMarker mc = m;
+                mc.time_min = std::max(0.0, new_start_s / 60.0);
+                if (m.duration_s > 0.0) {
+                    double new_end_s = map_time_s(orig_start_s + m.duration_s, nullptr);
+                    mc.duration_s = std::max(0.0, new_end_s - new_start_s);
+                }
+                out.push_back(std::move(mc));
+            }
+            return out;
+        };
+
+        res.working_markers = remap_marker_list(raw_markers, &res.relocated_markers);
+        res.recording.original_markers = remap_marker_list(raw_rec.original_markers, nullptr);
+
+        std::ostringstream os;
+        os << "Artifact removal: excised " << res.removed_samples << " sample(s) across "
+           << coalesced.size() << " interval(s); relocated " << res.relocated_markers
+           << " covered marker(s) to splice point.";
+        res.log_notes.push_back(os.str());
+    }
+
+    // Step 2: Signal Jump Corrections (evaluated on the post-artifact-removal timeline!)
+    // Subtracts (jump_median - baseline_median) from the jumped segment so its stable level aligns with baseline.
+    const size_t n_cur = res.recording.time_min.size();
+    for (size_t ji = 0; ji < qc_cfg.jump_corrections.size(); ++ji) {
+        const auto& jc = qc_cfg.jump_corrections[ji];
+        double b_lo = std::min(jc.baseline_start_min, jc.baseline_end_min);
+        double b_hi = std::max(jc.baseline_start_min, jc.baseline_end_min);
+        double j_lo = std::min(jc.jump_start_min, jc.jump_end_min);
+        double j_hi = std::max(jc.jump_start_min, jc.jump_end_min);
+        if (!(std::isfinite(b_lo) && std::isfinite(b_hi) && b_hi > b_lo &&
+              std::isfinite(j_lo) && std::isfinite(j_hi) && j_hi > j_lo)) {
+            res.log_notes.push_back("Jump #" + std::to_string(ji + 1) + ": skipped (invalid window bounds).");
+            continue;
+        }
+
+        int cols_adjusted = 0;
+        for (auto& [col_name, vec] : res.recording.columns) {
+            if (vec.size() != n_cur) continue;
+            auto dash = col_name.find('-');
+            std::string col_ch = (dash == std::string::npos) ? col_name : col_name.substr(0, dash);
+            std::string col_wl = (dash == std::string::npos) ? "" : col_name.substr(dash + 1);
+            if (!jc.channel.empty() && jc.channel != "All" && col_ch != jc.channel) continue;
+            if (!jc.wavelength.empty() && jc.wavelength != "All" && col_wl != jc.wavelength) continue;
+
+            std::vector<double> base_vals, jump_vals;
+            for (size_t i = 0; i < n_cur; ++i) {
+                double tm = res.recording.time_min[i];
+                double y = vec[i];
+                if (!std::isfinite(y)) continue;
+                if (tm >= b_lo && tm <= b_hi) base_vals.push_back(y);
+                if (tm >= j_lo && tm <= j_hi) jump_vals.push_back(y);
+            }
+            if (base_vals.empty() || jump_vals.empty()) {
+                res.log_notes.push_back("Jump #" + std::to_string(ji + 1) + " [" + col_name + "]: skipped (empty baseline or jump window).");
+                continue;
+            }
+            double base_med = nan_median(base_vals);
+            double jump_med = nan_median(jump_vals);
+            if (!std::isfinite(base_med) || !std::isfinite(jump_med)) continue;
+            double jump_diff = jump_med - base_med;
+            for (size_t i = 0; i < n_cur; ++i) {
+                double tm = res.recording.time_min[i];
+                bool in_scope = jc.apply_to_end ? (tm >= j_lo) : (tm >= j_lo && tm <= j_hi);
+                if (in_scope && std::isfinite(vec[i])) {
+                    vec[i] -= jump_diff;
+                }
+            }
+            ++cols_adjusted;
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(3)
+               << "Jump #" << (ji + 1) << " [" << col_name << "]: baseline=" << base_med
+               << ", jump=" << jump_med << ", subtracted=" << (jump_diff >= 0 ? "+" : "") << jump_diff
+               << (jc.apply_to_end ? " (to end)" : " (window only)");
+            res.log_notes.push_back(os.str());
+        }
+        if (cols_adjusted == 0) {
+            res.log_notes.push_back("Jump #" + std::to_string(ji + 1) + ": no matching channel/wavelength found.");
+        }
+    }
+
+    // Tag fingerprint with QC signature so RwdFitCache never reuses stale pre-QC fits
+    {
+        std::ostringstream qsig;
+        qsig << std::setprecision(10) << "|QC:A=";
+        for (const auto& a : qc_cfg.artifact_removals) qsig << a.start_min << "-" << a.end_min << ";";
+        qsig << "|J=";
+        for (const auto& j : qc_cfg.jump_corrections) {
+            qsig << j.channel << ":" << j.wavelength << ":"
+                 << j.baseline_start_min << "-" << j.baseline_end_min << ":"
+                 << j.jump_start_min << "-" << j.jump_end_min << ":" << (j.apply_to_end ? 1 : 0) << ";";
+        }
+        res.recording.source_fingerprint += qsig.str();
+    }
+    return res;
 }
 
 // ============================================================================
@@ -1846,6 +2178,40 @@ RwdEventAnalysisResult calculate_rwd_events(const RwdProcessedData& proc, const 
     for (size_t i = 0; i < gn; ++i) if (res.relative_time_s[i] >= -cfg.baseline_seconds && res.relative_time_s[i] < 0.0) base_idx.push_back(i);
     if (base_idx.size() < 2) throw std::runtime_error("Event baseline window has <2 grid points.");
 
+    // Effective sampling rate of the uniform aligned grid
+    const double grid_fs_hz = (gn >= 2 && (res.relative_time_s.back() - res.relative_time_s.front()) > 1e-9)
+        ? (static_cast<double>(gn - 1) / (res.relative_time_s.back() - res.relative_time_s.front()))
+        : std::max(proc.sample_rate_hz, 0.1);
+
+    // Precompute post-calculation downsample indices anchored at t = 0 (index n_pre) so t = 0 is always preserved
+    // and spacing remains strictly uniform across the entire event window.
+    std::vector<size_t> ds_idx;
+    size_t ds_step = 1;
+    if (cfg.downsample_enabled && std::isfinite(cfg.downsample_value) && cfg.downsample_value > 0.0) {
+        ds_step = (cfg.downsample_mode == "seconds")
+            ? std::max<size_t>(1, static_cast<size_t>(std::llround(cfg.downsample_value * grid_fs_hz)))
+            : std::max<size_t>(1, static_cast<size_t>(std::llround(cfg.downsample_value)));
+    }
+    if (ds_step > 1 && gn > 2) {
+        size_t first_idx = n_pre % ds_step;
+        for (size_t i = first_idx; i < gn; i += ds_step) ds_idx.push_back(i);
+        if (ds_idx.size() < 2) {
+            ds_idx.clear();
+            ds_idx.push_back(0);
+            if (n_pre > 0 && n_pre < gn - 1) ds_idx.push_back(n_pre);
+            ds_idx.push_back(gn - 1);
+        }
+    }
+    const bool do_smooth = (std::isfinite(cfg.smooth_s) && cfg.smooth_s > 0.0);
+    const bool do_ds = (!ds_idx.empty() && ds_idx.size() < gn);
+    const size_t out_n = do_ds ? ds_idx.size() : gn;
+    auto pick_ds = [&](const std::vector<double>& src) -> std::vector<double> {
+        if (!do_ds) return src;
+        std::vector<double> dst(ds_idx.size());
+        for (size_t i = 0; i < ds_idx.size(); ++i) dst[i] = src[ds_idx[i]];
+        return dst;
+    };
+
     const double max_gap_s = std::max(1.0, 4.0 * dt);
     const double t_lo = proc.original_time_s.front(), t_hi = proc.original_time_s.back();
 
@@ -1904,25 +2270,56 @@ RwdEventAnalysisResult calculate_rwd_events(const RwdProcessedData& proc, const 
             }
         }
 
-        esr.corrected_mean.assign(gn, kNaN); esr.corrected_sem.assign(gn, kNaN);
-        esr.dff_mean.assign(gn, kNaN); esr.dff_sem.assign(gn, kNaN);
-        esr.zscore_mean.assign(gn, kNaN); esr.zscore_sem.assign(gn, kNaN);
-        esr.zscore_of_average.assign(gn, kNaN);
+        // Compute Z-score of average dF/F0 BEFORE post-smoothing/downsampling so baseline SD is never biased
+        std::vector<double> full_z_of_avg(gn, kNaN);
+        if (!esr.trials.empty()) {
+            std::vector<double> full_dff_mean(gn, kNaN), vd(esr.trials.size());
+            for (size_t k = 0; k < gn; ++k) {
+                for (size_t t = 0; t < esr.trials.size(); ++t) vd[t] = esr.trials[t].dff_percent[k];
+                full_dff_mean[k] = nan_mean(vd);
+            }
+            std::vector<double> ab; for (size_t bi : base_idx) ab.push_back(full_dff_mean[bi]);
+            double abm = nan_mean(ab), absd = nan_std(ab, 1);
+            if (std::isfinite(absd) && absd > 1e-12)
+                for (size_t k = 0; k < gn; ++k) if (std::isfinite(full_dff_mean[k])) full_z_of_avg[k] = (full_dff_mean[k] - abm) / absd;
+        }
+
+        // Apply post-calculation smoothing & downsampling AFTER dF/F0 and Z-score computation
+        if (do_smooth || do_ds) {
+            for (auto& td : esr.trials) {
+                if (do_smooth) {
+                    td.corrected = apply_display_smoothing(td.corrected, grid_fs_hz, cfg.smooth_s);
+                    td.dff_percent = apply_display_smoothing(td.dff_percent, grid_fs_hz, cfg.smooth_s);
+                    td.zscore = apply_display_smoothing(td.zscore, grid_fs_hz, cfg.smooth_s);
+                }
+                if (do_ds) {
+                    td.corrected = pick_ds(td.corrected);
+                    td.dff_percent = pick_ds(td.dff_percent);
+                    td.zscore = pick_ds(td.zscore);
+                }
+            }
+            if (do_smooth) full_z_of_avg = apply_display_smoothing(full_z_of_avg, grid_fs_hz, cfg.smooth_s);
+            if (do_ds) full_z_of_avg = pick_ds(full_z_of_avg);
+        }
+
+        esr.corrected_mean.assign(out_n, kNaN); esr.corrected_sem.assign(out_n, kNaN);
+        esr.dff_mean.assign(out_n, kNaN); esr.dff_sem.assign(out_n, kNaN);
+        esr.zscore_mean.assign(out_n, kNaN); esr.zscore_sem.assign(out_n, kNaN);
+        esr.zscore_of_average = std::move(full_z_of_avg);
         if (!esr.trials.empty()) {
             std::vector<double> vc(esr.trials.size()), vd(esr.trials.size()), vz(esr.trials.size());
-            for (size_t k = 0; k < gn; ++k) {
+            for (size_t k = 0; k < out_n; ++k) {
                 for (size_t t = 0; t < esr.trials.size(); ++t) { vc[t] = esr.trials[t].corrected[k]; vd[t] = esr.trials[t].dff_percent[k]; vz[t] = esr.trials[t].zscore[k]; }
                 esr.corrected_mean[k] = nan_mean(vc); esr.corrected_sem[k] = nan_sem(vc);
                 esr.dff_mean[k] = nan_mean(vd); esr.dff_sem[k] = nan_sem(vd);
                 esr.zscore_mean[k] = nan_mean(vz); esr.zscore_sem[k] = nan_sem(vz);
             }
-            std::vector<double> ab; for (size_t bi : base_idx) ab.push_back(esr.dff_mean[bi]);
-            double abm = nan_mean(ab), absd = nan_std(ab, 1);
-            if (std::isfinite(absd) && absd > 1e-12)
-                for (size_t k = 0; k < gn; ++k) if (std::isfinite(esr.dff_mean[k])) esr.zscore_of_average[k] = (esr.dff_mean[k] - abm) / absd;
         }
         res.signal_order.push_back(sk);
         res.by_signal[sk] = std::move(esr);
+    }
+    if (do_ds) {
+        res.relative_time_s = pick_ds(res.relative_time_s);
     }
     return res;
 }
@@ -2087,14 +2484,16 @@ std::filesystem::path export_rwd_tables_and_json(
         }
     }
 
-    // Always write analysis_params.json so Batch Analysis can reliably auto-detect animal, channel, wavelength, and events!
+    // Always write analysis_params.json with complete reproducible snapshot so Batch Analysis
+    // AND Single-Trace saved-analysis reload/edit both work seamlessly per channel!
     {
         nlohmann::json meta;
-        meta["schema_version"] = "1.0";
+        meta["schema_version"] = "1.1";
         meta["export_time"] = current_timestamp_str();
         meta["animal_id"] = animal_id;
         meta["recording_folder"] = rec.folder.string();
         meta["source_type"] = rec.source_type;
+        meta["source_fingerprint"] = rec.source_fingerprint;
         meta["channel"] = proc.applied_config.source_channel;
         meta["analysis_wavelength"] = proc.applied_config.analysis_wavelength;
         meta["reference_wavelength"] = proc.applied_config.reference_wavelength;
@@ -2103,6 +2502,56 @@ std::filesystem::path export_rwd_tables_and_json(
         meta["bleaching_form"] = proc.applied_config.bleaching_form;
         meta["valid_range_min"] = {proc.applied_config.range_start_min, proc.applied_config.range_end_min};
         meta["sample_rate_hz"] = proc.sample_rate_hz;
+        meta["processing"] = processing_config_to_json(proc.applied_config);
+
+        nlohmann::json j_fits = nlohmann::json::object();
+        for (const auto& [wl, fr] : proc.fit_results) j_fits[wl] = fr.to_json();
+        meta["fit_parameters"] = j_fits;
+
+        if (!rec.applied_qc.empty()) {
+            nlohmann::json j_art = nlohmann::json::array();
+            for (const auto& a : rec.applied_qc.artifact_removals) {
+                j_art.push_back({{"start_min", a.start_min}, {"end_min", a.end_min}, {"note", a.note}});
+            }
+            nlohmann::json j_jmp = nlohmann::json::array();
+            for (const auto& j : rec.applied_qc.jump_corrections) {
+                j_jmp.push_back({
+                    {"channel", j.channel},
+                    {"wavelength", j.wavelength},
+                    {"baseline_start_min", j.baseline_start_min},
+                    {"baseline_end_min", j.baseline_end_min},
+                    {"jump_start_min", j.jump_start_min},
+                    {"jump_end_min", j.jump_end_min},
+                    {"apply_to_end", j.apply_to_end},
+                    {"note", j.note}
+                });
+            }
+            meta["data_qc"] = {{"artifact_removals", j_art}, {"jump_corrections", j_jmp}};
+        }
+
+        if (norm) {
+            meta["norm_config"] = {
+                {"baseline_start_min", norm->config.baseline_start_min},
+                {"baseline_end_min", norm->config.baseline_end_min},
+                {"zero_time_min", norm->config.zero_time_min.has_value() ? json_num(*norm->config.zero_time_min) : nlohmann::json(nullptr)},
+                {"display_smooth_s", norm->config.display_smooth_s},
+                {"downsample_enabled", norm->config.downsample_enabled},
+                {"downsample_mode", norm->config.downsample_mode},
+                {"downsample_value", norm->config.downsample_value}
+            };
+        }
+
+        auto markers_to_json = [](const std::vector<RwdMarker>& ms) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& m : ms) {
+                arr.push_back({{"id", m.id}, {"time_min", m.time_min}, {"duration_s", m.duration_s}, {"name", m.name}, {"source", m.source}});
+            }
+            return arr;
+        };
+        meta["working_markers"] = markers_to_json(working_markers);
+        if (!opts.raw_working_markers.empty()) {
+            meta["raw_working_markers"] = markers_to_json(opts.raw_working_markers);
+        }
 
         nlohmann::json j_off = nlohmann::json::object();
         for (const auto& [w, v] : proc.applied_config.offsets) j_off[w] = v;
@@ -2126,6 +2575,31 @@ std::filesystem::path export_rwd_tables_and_json(
                 {"pre", events->config.pre_seconds},
                 {"post", events->config.post_seconds},
                 {"baseline", events->config.baseline_seconds}
+            };
+            meta["event_post_processing"] = {
+                {"smooth_s", events->config.smooth_s},
+                {"downsample_enabled", events->config.downsample_enabled},
+                {"downsample_mode", events->config.downsample_mode},
+                {"downsample_value", events->config.downsample_value},
+                {"output_points", events->relative_time_s.size()}
+            };
+            std::vector<std::string> ev_marker_names_list(ev_names.begin(), ev_names.end());
+            meta["event_config"] = {
+                {"pre_seconds", events->config.pre_seconds},
+                {"post_seconds", events->config.post_seconds},
+                {"baseline_seconds", events->config.baseline_seconds},
+                {"pool_baseline_sd", events->config.pool_baseline_sd},
+                {"average_z_mode", events->config.average_z_mode},
+                {"smooth_s", events->config.smooth_s},
+                {"downsample_enabled", events->config.downsample_enabled},
+                {"downsample_mode", events->config.downsample_mode},
+                {"downsample_value", events->config.downsample_value},
+                {"signal_keys", events->config.signal_keys},
+                {"selected_marker_names", ev_marker_names_list},
+                {"heatmap_colormap", opts.heatmap_colormap},
+                {"heatmap_auto_scale", opts.heatmap_auto_scale},
+                {"heatmap_vmin", opts.heatmap_vmin},
+                {"heatmap_vmax", opts.heatmap_vmax}
             };
             std::vector<std::string> exp_sigs;
             for (const auto& sk : events->signal_order) {
@@ -2162,29 +2636,201 @@ std::filesystem::path export_rwd_tables_and_json(
     return out_dir;
 }
 
+std::vector<SavedAnalysisSummary> discover_saved_analyses(const std::filesystem::path& rec_folder) {
+    std::vector<SavedAnalysisSummary> out;
+    if (rec_folder.empty()) return out;
+    auto analysis_dir = get_analysis_directory(rec_folder);
+    std::error_code ec;
+    if (!std::filesystem::exists(analysis_dir, ec) || !std::filesystem::is_directory(analysis_dir, ec)) {
+        return out;
+    }
+
+    auto try_add_json = [&](const std::filesystem::path& jp) {
+        try {
+            nlohmann::json j = nlohmann::json::parse(read_text_file_utf8(jp));
+            if (!j.is_object()) return;
+            SavedAnalysisSummary s;
+            s.json_path = jp;
+            s.folder_name = jp.parent_path().filename().string();
+            s.export_time = j.value("export_time", std::string{});
+            s.channel = j.value("channel", std::string{});
+            s.analysis_wavelength = j.value("analysis_wavelength", std::string{});
+            s.reference_wavelength = j.value("reference_wavelength", std::string("None"));
+            s.combine_mode = canonical_combine_mode(j.value("combine_mode", std::string("Regression")));
+            if (j.contains("processing") && j["processing"].is_object()) {
+                s.has_full_snapshot = true;
+                const auto& pr = j["processing"];
+                if (s.channel.empty()) s.channel = pr.value("source_channel", std::string{});
+                if (s.analysis_wavelength.empty()) s.analysis_wavelength = pr.value("analysis_wavelength", std::string{});
+                if (s.reference_wavelength.empty()) s.reference_wavelength = pr.value("reference_wavelength", std::string("None"));
+                if (pr.contains("combine_mode")) s.combine_mode = canonical_combine_mode(pr.value("combine_mode", s.combine_mode));
+            }
+            if (j.contains("events") && j["events"].is_array()) {
+                for (const auto& ev : j["events"]) if (ev.is_string()) s.events.push_back(ev.get<std::string>());
+            }
+            if (j.contains("data_qc") && j["data_qc"].is_object()) {
+                const auto& dq = j["data_qc"];
+                bool has_a = dq.contains("artifact_removals") && dq["artifact_removals"].is_array() && !dq["artifact_removals"].empty();
+                bool has_j = dq.contains("jump_corrections") && dq["jump_corrections"].is_array() && !dq["jump_corrections"].empty();
+                s.has_qc = (has_a || has_j);
+            }
+            out.push_back(std::move(s));
+        } catch (...) {}
+    };
+
+    for (const auto& entry : std::filesystem::directory_iterator(analysis_dir, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        auto ap = entry.path() / "analysis_params.json";
+        if (std::filesystem::exists(ap, ec)) {
+            try_add_json(ap);
+            continue;
+        }
+        auto lp = entry.path() / "parameters_and_marker_edits.json";
+        if (std::filesystem::exists(lp, ec)) {
+            try_add_json(lp);
+        }
+    }
+
+    // Sort newest export_time first (fallback to last_write_time)
+    std::sort(out.begin(), out.end(), [](const SavedAnalysisSummary& a, const SavedAnalysisSummary& b) {
+        if (!a.export_time.empty() && !b.export_time.empty() && a.export_time != b.export_time) {
+            return a.export_time > b.export_time;
+        }
+        std::error_code e1, e2;
+        auto ta = std::filesystem::last_write_time(a.json_path, e1);
+        auto tb = std::filesystem::last_write_time(b.json_path, e2);
+        if (!e1 && !e2 && ta != tb) return ta > tb;
+        return a.folder_name < b.folder_name;
+    });
+    return out;
+}
+
 LoadedSavedAnalysis load_saved_rwd_analysis(const std::filesystem::path& json_path, const RwdRecording& current_rec) {
     nlohmann::json j = nlohmann::json::parse(read_text_file_utf8(json_path));
-    if (!j.is_object() || !j.contains("processing")) throw std::runtime_error("Invalid parameters_and_marker_edits.json");
+    if (!j.is_object()) throw std::runtime_error("Invalid saved analysis JSON: " + json_path.string());
 
     LoadedSavedAnalysis out;
     out.json_path = json_path;
     out.raw_json = j;
+    out.export_time = j.value("export_time", std::string{});
     out.suggested_output_name = json_path.parent_path().filename().string();
-    out.config = processing_config_from_json(j["processing"], current_rec);
 
+    // 1. Parse Data QC rules if present
+    if (j.contains("data_qc") && j["data_qc"].is_object()) {
+        const auto& dq = j["data_qc"];
+        if (dq.contains("artifact_removals") && dq["artifact_removals"].is_array()) {
+            for (const auto& ja : dq["artifact_removals"]) {
+                ArtifactRemoveInterval a;
+                a.start_min = ja.value("start_min", 0.0);
+                a.end_min = ja.value("end_min", 0.0);
+                a.note = ja.value("note", std::string{});
+                if (std::isfinite(a.start_min) && std::isfinite(a.end_min) && a.end_min > a.start_min) {
+                    out.qc_config.artifact_removals.push_back(std::move(a));
+                }
+            }
+        }
+        if (dq.contains("jump_corrections") && dq["jump_corrections"].is_array()) {
+            for (const auto& jj : dq["jump_corrections"]) {
+                SignalJumpCorrection jc;
+                jc.channel = jj.value("channel", std::string("All"));
+                jc.wavelength = jj.value("wavelength", std::string("All"));
+                jc.baseline_start_min = jj.value("baseline_start_min", 0.0);
+                jc.baseline_end_min = jj.value("baseline_end_min", 0.0);
+                jc.jump_start_min = jj.value("jump_start_min", 0.0);
+                jc.jump_end_min = jj.value("jump_end_min", 0.0);
+                jc.apply_to_end = jj.value("apply_to_end", false);
+                jc.note = jj.value("note", std::string{});
+                out.qc_config.jump_corrections.push_back(std::move(jc));
+            }
+        }
+    }
+
+    // 2. Parse processing config (supports v1.1 full "processing", v1.0 flat analysis_params.json, and legacy format)
+    if (j.contains("processing") && j["processing"].is_object()) {
+        out.config = processing_config_from_json(j["processing"], current_rec);
+    } else if (j.contains("channel") || j.contains("analysis_wavelength") || j.contains("offsets")) {
+        RwdProcessingConfig cfg;
+        cfg.source_channel = j.value("channel", current_rec.channel_names.empty() ? std::string("CH1") : current_rec.channel_names.front());
+        if (!current_rec.channel_wavelengths.count(cfg.source_channel) && !current_rec.channel_names.empty()) {
+            cfg.source_channel = current_rec.channel_names.front();
+        }
+        cfg.range_start_min = current_rec.time_min.empty() ? 0.0 : current_rec.time_min.front();
+        cfg.range_end_min = current_rec.time_min.empty() ? 0.0 : current_rec.time_min.back();
+        if (j.contains("valid_range_min") && j["valid_range_min"].is_array() && j["valid_range_min"].size() == 2) {
+            double a = j["valid_range_min"][0].get<double>();
+            double b = j["valid_range_min"][1].get<double>();
+            if (std::isfinite(a) && std::isfinite(b) && b > a) {
+                cfg.range_start_min = a;
+                cfg.range_end_min = b;
+            }
+        }
+        cfg.analysis_wavelength = j.value("analysis_wavelength", std::string("470"));
+        cfg.reference_wavelength = j.value("reference_wavelength", std::string("410"));
+        cfg.combine_mode = canonical_combine_mode(j.value("combine_mode", std::string("Regression")));
+        cfg.bleaching_form = j.value("bleaching_form", std::string("additive"));
+        if (j.contains("offsets") && j["offsets"].is_object()) {
+            for (const auto& [w, v] : j["offsets"].items()) if (v.is_number()) cfg.offsets[w] = v.get<double>();
+        }
+        if (j.contains("f0") && j["f0"].is_object()) {
+            for (const auto& [w, v] : j["f0"].items()) if (v.is_number()) cfg.fitting_baselines[w] = v.get<double>();
+        }
+        if (current_rec.channel_wavelengths.count(cfg.source_channel)) {
+            for (const auto& wl : current_rec.channel_wavelengths.at(cfg.source_channel)) {
+                if (!cfg.fit_models.count(wl)) cfg.fit_models[wl] = "double_exponential";
+                if (!cfg.baseline_modes.count(wl)) cfg.baseline_modes[wl] = "fit_constant";
+                if (!cfg.fit_betas.count(wl)) cfg.fit_betas[wl] = 8.0;
+                if (!cfg.fit_smoothing_s.count(wl)) cfg.fit_smoothing_s[wl] = -1.0;
+            }
+        }
+        out.config = std::move(cfg);
+    } else {
+        throw std::runtime_error("Unrecognized analysis JSON format: " + json_path.string());
+    }
+
+    // 3. Parse fingerprint & saved fit parameters
+    if (j.contains("source_fingerprint") && j["source_fingerprint"].is_string()) {
+        std::string fp = j["source_fingerprint"].get<std::string>();
+        if (!fp.empty() && !current_rec.source_fingerprint.empty()) {
+            // Compare base raw file fingerprint (strip any |QC: suffix)
+            auto base_fp = [](const std::string& s) {
+                auto p = s.find("|QC:");
+                return (p == std::string::npos) ? s : s.substr(0, p);
+            };
+            out.fingerprint_matches = (base_fp(fp) == base_fp(current_rec.source_fingerprint));
+        }
+    }
+    if (j.contains("fit_parameters") && j["fit_parameters"].is_object()) {
+        for (const auto& [wl, jf] : j["fit_parameters"].items()) {
+            if (jf.is_object()) out.saved_fits[wl] = BleachingFitResult::from_json(wl, jf);
+        }
+    }
+
+    // 4. Parse normalization config (v1.1 "norm_config" or legacy "fit_details.normalization" + "display_processing")
+    if (j.contains("norm_config") && j["norm_config"].is_object()) {
+        const auto& nc = j["norm_config"];
+        out.norm_config.baseline_start_min = nc.value("baseline_start_min", 0.0);
+        out.norm_config.baseline_end_min = nc.value("baseline_end_min", 1.0);
+        if (nc.contains("zero_time_min") && nc["zero_time_min"].is_number()) out.norm_config.zero_time_min = nc["zero_time_min"].get<double>();
+        out.norm_config.display_smooth_s = nc.value("display_smooth_s", 0.0);
+        out.norm_config.downsample_enabled = nc.value("downsample_enabled", false);
+        out.norm_config.downsample_mode = nc.value("downsample_mode", std::string("points"));
+        out.norm_config.downsample_value = nc.value("downsample_value", 1.0);
+        out.has_norm_config = true;
+    }
     if (j.contains("fit_details") && j["fit_details"].is_object()) {
         const auto& fd = j["fit_details"];
         if (fd.contains("source_fingerprint") && fd["source_fingerprint"].is_string()) {
             std::string fp = fd["source_fingerprint"].get<std::string>();
             if (!fp.empty() && !current_rec.source_fingerprint.empty()) out.fingerprint_matches = (fp == current_rec.source_fingerprint);
         }
-        if (fd.contains("normalization") && fd["normalization"].is_object()) {
+        if (!out.has_norm_config && fd.contains("normalization") && fd["normalization"].is_object()) {
             const auto& jn = fd["normalization"];
             out.norm_config.baseline_start_min = jn.value("baseline_start_min", 0.0);
             out.norm_config.baseline_end_min = jn.value("baseline_end_min", 1.0);
             if (jn.contains("zero_time_min") && jn["zero_time_min"].is_number()) out.norm_config.zero_time_min = jn["zero_time_min"].get<double>();
+            out.has_norm_config = true;
         }
-        if (fd.contains("fit_parameters") && fd["fit_parameters"].is_object()) {
+        if (out.saved_fits.empty() && fd.contains("fit_parameters") && fd["fit_parameters"].is_object()) {
             for (const auto& [wl, jf] : fd["fit_parameters"].items())
                 if (jf.is_object()) out.saved_fits[wl] = BleachingFitResult::from_json(wl, jf);
         }
@@ -2197,8 +2843,72 @@ LoadedSavedAnalysis load_saved_rwd_analysis(const std::filesystem::path& json_pa
         out.norm_config.downsample_value = dp.value("downsample_value", 1.0);
     }
 
-    auto restored = current_rec.original_markers;
-    if (j.contains("marker_edits") && j["marker_edits"].is_object()) {
+    // 5. Parse Event config (v1.1 "event_config" or v1.0 "event_window_s" + "event_post_processing")
+    if (j.contains("event_config") && j["event_config"].is_object()) {
+        const auto& ec = j["event_config"];
+        out.has_event_config = true;
+        out.event_pre_s = ec.value("pre_seconds", 5.0);
+        out.event_post_s = ec.value("post_seconds", 30.0);
+        out.event_base_s = ec.value("baseline_seconds", 5.0);
+        out.event_pooled_sd = ec.value("pool_baseline_sd", false);
+        out.event_z_mode = ec.value("average_z_mode", std::string("mean_of_trials"));
+        out.event_smooth_s = ec.value("smooth_s", 0.0);
+        out.event_downsample_enabled = ec.value("downsample_enabled", false);
+        out.event_downsample_mode = ec.value("downsample_mode", std::string("points"));
+        out.event_downsample_value = ec.value("downsample_value", 1.0);
+        if (ec.contains("signal_keys") && ec["signal_keys"].is_array()) {
+            out.event_signal_keys = ec["signal_keys"].get<std::vector<std::string>>();
+        }
+        if (ec.contains("selected_marker_names") && ec["selected_marker_names"].is_array()) {
+            out.event_marker_names = ec["selected_marker_names"].get<std::vector<std::string>>();
+        }
+        out.event_heatmap_cmap = ec.value("heatmap_colormap", std::string("bgy"));
+        out.event_heatmap_auto = ec.value("heatmap_auto_scale", true);
+        out.event_heatmap_vmin = ec.value("heatmap_vmin", -5.0);
+        out.event_heatmap_vmax = ec.value("heatmap_vmax", 5.0);
+    } else if (j.contains("event_window_s") && j["event_window_s"].is_object()) {
+        const auto& ew = j["event_window_s"];
+        out.has_event_config = true;
+        out.event_pre_s = ew.value("pre", 5.0);
+        out.event_post_s = ew.value("post", 30.0);
+        out.event_base_s = ew.value("baseline", 5.0);
+        if (j.contains("event_post_processing") && j["event_post_processing"].is_object()) {
+            const auto& ep = j["event_post_processing"];
+            out.event_smooth_s = ep.value("smooth_s", 0.0);
+            out.event_downsample_enabled = ep.value("downsample_enabled", false);
+            out.event_downsample_mode = ep.value("downsample_mode", std::string("points"));
+            out.event_downsample_value = ep.value("downsample_value", 1.0);
+        }
+        if (j.contains("events") && j["events"].is_array()) {
+            for (const auto& ev : j["events"]) if (ev.is_string()) out.event_marker_names.push_back(ev.get<std::string>());
+        }
+    }
+
+    // 6. Restore markers (prefer raw_working_markers if QC present, else working_markers, else legacy marker_edits)
+    auto parse_marker_arr = [](const nlohmann::json& arr) {
+        std::vector<RwdMarker> ms;
+        for (const auto& jm : arr) {
+            if (!jm.is_object() || !jm.contains("time_min")) continue;
+            ms.push_back({
+                jm.value("id", std::string{}),
+                jm.value("time_min", 0.0),
+                jm.value("duration_s", 0.0),
+                jm.value("name", std::string("Marker")),
+                jm.value("source", std::string("original"))
+            });
+        }
+        std::stable_sort(ms.begin(), ms.end(), [](const RwdMarker& a, const RwdMarker& b) { return a.time_min < b.time_min; });
+        return ms;
+    };
+
+    if (j.contains("raw_working_markers") && j["raw_working_markers"].is_array()) {
+        out.restored_markers = parse_marker_arr(j["raw_working_markers"]);
+        out.has_restored_markers = true;
+    } else if (j.contains("working_markers") && j["working_markers"].is_array() && out.qc_config.artifact_removals.empty()) {
+        out.restored_markers = parse_marker_arr(j["working_markers"]);
+        out.has_restored_markers = true;
+    } else if (j.contains("marker_edits") && j["marker_edits"].is_object()) {
+        auto restored = current_rec.original_markers;
         const auto& me = j["marker_edits"];
         if (me.contains("deleted_original_markers") && me["deleted_original_markers"].is_array()) {
             for (const auto& dm : me["deleted_original_markers"]) {
@@ -2218,10 +2928,47 @@ LoadedSavedAnalysis load_saved_rwd_analysis(const std::filesystem::path& json_pa
                 }
             }
         }
+        std::stable_sort(restored.begin(), restored.end(), [](const RwdMarker& a, const RwdMarker& b) { return a.time_min < b.time_min; });
+        out.restored_markers = std::move(restored);
+        out.has_restored_markers = true;
+    } else {
+        out.restored_markers = current_rec.original_markers;
     }
-    std::stable_sort(restored.begin(), restored.end(), [](const RwdMarker& a, const RwdMarker& b) { return a.time_min < b.time_min; });
-    out.restored_markers = std::move(restored);
     return out;
+}
+
+void apply_saved_analysis_to_session(SessionState& st, const LoadedSavedAnalysis& saved) {
+    st.has_saved_config = true;
+    st.qc_config = saved.qc_config;
+    if (saved.has_restored_markers) {
+        st.working_markers = saved.restored_markers;
+    }
+    st.processing_config = saved.config;
+    if (saved.has_norm_config) {
+        st.norm_config = saved.norm_config;
+    }
+    if (saved.has_event_config) {
+        st.event_pre_s = saved.event_pre_s;
+        st.event_post_s = saved.event_post_s;
+        st.event_base_s = saved.event_base_s;
+        st.event_pooled_sd = saved.event_pooled_sd;
+        st.event_z_mode = saved.event_z_mode;
+        st.event_smooth_s = saved.event_smooth_s;
+        st.event_downsample_enabled = saved.event_downsample_enabled;
+        st.event_downsample_mode = saved.event_downsample_mode;
+        st.event_downsample_value = saved.event_downsample_value;
+        st.event_has_result = true;
+        st.event_signal_keys = saved.event_signal_keys;
+        st.event_marker_names = saved.event_marker_names;
+        st.event_heatmap_cmap = saved.event_heatmap_cmap;
+        st.event_heatmap_auto = saved.event_heatmap_auto;
+        st.event_heatmap_vmin = saved.event_heatmap_vmin;
+        st.event_heatmap_vmax = saved.event_heatmap_vmax;
+    } else {
+        st.event_has_result = false;
+    }
+    st.saved_fits = saved.saved_fits;
+    st.restored_analysis_source = saved.suggested_output_name;
 }
 
 std::vector<SavedAnalysisDiffRow> compare_rwd_configs(

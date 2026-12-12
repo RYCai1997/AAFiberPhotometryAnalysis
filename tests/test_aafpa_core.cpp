@@ -585,6 +585,286 @@ void test_valid_range_crop_preserves_fit_and_motion(const fs::path& tmp) {
            "recompute_motion_correction_in_place leaves bleaching fitted & corrected traces completely untouched");
 }
 
+void test_event_post_smooth_downsample_and_auto_time_unit(const fs::path& tmp) {
+    // 1. Auto time unit threshold <= 120 rule
+    expect(aaplot::choose_auto_time_unit(35.0) == "s", "35 s -> s");
+    expect(aaplot::choose_auto_time_unit(120.0) == "s", "120 s -> s");
+    expect(aaplot::choose_auto_time_unit(121.0) == "min", "121 s -> min");
+    expect(aaplot::choose_auto_time_unit(7200.0) == "min", "120 min (7200 s) -> min");
+    expect(aaplot::choose_auto_time_unit(7201.0) == "h", ">120 min (7201 s) -> h");
+
+    // 2. Event post-calculation smooth & downsample + export propagation
+    fs::path dir = tmp / "EventSmoothDsTest";
+    create_synthetic_rwd_folder(dir);
+    auto st = aaplot::load_recording_session_auto(dir, true);
+
+    aaplot::RwdProcessingConfig pcfg;
+    pcfg.source_channel = "CH1";
+    pcfg.range_start_min = st.recording.time_min.front();
+    pcfg.range_end_min = st.recording.time_min.back();
+    pcfg.analysis_wavelength = "470";
+    pcfg.reference_wavelength = "410";
+    pcfg.combine_mode = "Regression";
+    pcfg.offsets["410"] = 0.0;
+    pcfg.offsets["470"] = 0.0;
+    pcfg.fitting_baselines["410"] = 100.0;
+    pcfg.fitting_baselines["470"] = 200.0;
+    auto proc = aaplot::process_rwd_data(st.recording, pcfg, st.working_markers);
+
+    aaplot::RwdEventConfig raw_ecfg;
+    raw_ecfg.signal_keys = {"MotionCorrected", "470"};
+    raw_ecfg.selected_markers = st.working_markers;
+    raw_ecfg.pre_seconds = 5.0;
+    raw_ecfg.post_seconds = 20.0;
+    raw_ecfg.baseline_seconds = 5.0;
+    auto ev_raw = aaplot::calculate_rwd_events(proc, raw_ecfg);
+
+    aaplot::RwdEventConfig post_ecfg = raw_ecfg;
+    post_ecfg.smooth_s = 1.0;
+    post_ecfg.downsample_enabled = true;
+    post_ecfg.downsample_mode = "points";
+    post_ecfg.downsample_value = 5.0; // 10 Hz -> 2 Hz
+    auto ev_post = aaplot::calculate_rwd_events(proc, post_ecfg);
+
+    expect(ev_post.relative_time_s.size() < ev_raw.relative_time_s.size() && ev_post.relative_time_s.size() == 51,
+           "Event downsampling (Every 5 pts on 251 pts) yields 51 uniformly spaced points (got " + std::to_string(ev_post.relative_time_s.size()) + ")");
+
+    bool has_zero = false;
+    for (double t : ev_post.relative_time_s) if (std::abs(t) < 1e-9) has_zero = true;
+    expect(has_zero, "Event downsampling preserves exact t = 0.0 s alignment point");
+
+    const auto& tr_raw = ev_raw.by_signal.at("MotionCorrected").trials.front();
+    const auto& tr_post = ev_post.by_signal.at("MotionCorrected").trials.front();
+    expect(std::abs(tr_post.f0 - tr_raw.f0) < 1e-12 &&
+           std::abs(tr_post.baseline_dff_sd_own - tr_raw.baseline_dff_sd_own) < 1e-12,
+           "Post-calculation smooth/downsample does NOT alter baseline F0 or baseline SD used for dF/F0 & Z-score");
+
+    // Verify smoothing actually changed trace values relative to raw point subsampling
+    double max_diff_from_raw = 0.0;
+    for (size_t i = 0; i < ev_post.relative_time_s.size(); ++i) {
+        max_diff_from_raw = std::max(max_diff_from_raw, std::abs(tr_post.zscore[i] - tr_raw.zscore[i * 5]));
+    }
+    expect(max_diff_from_raw > 1e-3, "Post-calculation smoothing modifies event Z-score trace as expected");
+
+    // Verify exported CSVs receive the smoothed & downsampled data
+    aaplot::RwdExportOptions eopts;
+    eopts.export_event_dff_csv = true;
+    eopts.export_event_zscore_csv = true;
+    eopts.export_event_avg_csv = true;
+    auto out_dir = aaplot::export_rwd_tables_and_json(st.recording, proc, nullptr, &ev_post, st.working_markers, eopts);
+    auto dff_tbl = aaplot::read_csv_table(out_dir / "event_trials_Stim_dFF0.csv", 0, ',');
+    auto z_tbl = aaplot::read_csv_table(out_dir / "event_trials_Stim_zscore.csv", 0, ',');
+    auto avg_tbl = aaplot::read_csv_table(out_dir / "event_aligned_average.csv", 0, ',');
+    expect(dff_tbl.rows.size() == ev_post.relative_time_s.size() &&
+           z_tbl.rows.size() == ev_post.relative_time_s.size() &&
+           avg_tbl.rows.size() == ev_post.relative_time_s.size(),
+           "Exported event CSVs (dFF0, Z-score, average) all contain exact smoothed & downsampled point count");
+    double csv_z_mid = std::stod(z_tbl.rows[10][1]);
+    expect(std::abs(csv_z_mid - tr_post.zscore[10]) < 1e-5,
+           "Exported event_trials Z-score CSV matches smoothed & downsampled values");
+}
+
+void test_data_qc_artifact_remove_and_jump_correction(const fs::path& tmp) {
+    fs::path dir = tmp / "DataQcTest";
+    create_synthetic_rwd_folder(dir);
+    auto st = aaplot::load_recording_session_auto(dir, true);
+
+    // Inject a known artifact [1.0, 1.2 min] and a +50 step jump for t >= 1.2 min on CH1-470
+    auto& y470 = st.recording.columns.at("CH1-470");
+    for (size_t i = 0; i < st.recording.time_min.size(); ++i) {
+        double tm = st.recording.time_min[i];
+        if (tm >= 1.0 && tm <= 1.2) {
+            y470[i] = 999.0;
+        } else if (tm > 1.2) {
+            y470[i] += 50.0;
+        }
+    }
+    // Record original Stim time_min before QC, add a marker before artifact and one inside the artifact (should relocate to splice point 1.0 min)
+    double orig_stim_min = 0.0;
+    for (const auto& m : st.working_markers) if (m.name == "Stim") orig_stim_min = m.time_min;
+    st.working_markers.push_back({"before_art", 0.5, 0.0, "PreMarker", "manual"});
+    st.working_markers.push_back({"inside_art", 1.1, 0.0, "ArtMarker", "manual"});
+
+    aaplot::RwdDataQcConfig qc;
+    qc.artifact_removals.push_back({1.0, 1.2, "Cable artifact"});
+    // Jump correction runs AFTER artifact removal (splice is at 1.0 min),
+    // so post-splice jump window [1.02, 1.35 min] measures the shifted segment immediately after the splice!
+    aaplot::SignalJumpCorrection jc;
+    jc.channel = "CH1";
+    jc.wavelength = "470";
+    jc.baseline_start_min = 0.7;
+    jc.baseline_end_min = 0.95;
+    jc.jump_start_min = 1.02;
+    jc.jump_end_min = 1.35;
+    jc.apply_to_end = true;
+    qc.jump_corrections.push_back(jc);
+
+    auto qres = aaplot::apply_data_qc(st.recording, st.working_markers, qc);
+    expect(qres.splice_times_min.size() == 1 && std::abs(qres.splice_times_min[0] - 1.0) < 0.01,
+           "Data QC records exact post-splice timestamp (~1.0 min)");
+    expect(qres.removed_samples > 100 && qres.recording.time_min.size() == st.recording.time_min.size() - qres.removed_samples,
+           "Data QC artifact removal excises exact sample count");
+    expect(qres.relocated_markers == 1 && qres.working_markers.size() == st.working_markers.size(),
+           "Data QC preserves ALL markers and relocates covered marker to splice point");
+
+    // Verify spliced timeline is strictly monotonic with no gap > 0.15 s
+    double max_dt_s = 0.0;
+    for (size_t i = 1; i < qres.recording.time_s.size(); ++i) {
+        max_dt_s = std::max(max_dt_s, qres.recording.time_s[i] - qres.recording.time_s[i - 1]);
+    }
+    expect(max_dt_s > 0.05 && max_dt_s < 0.15,
+           "Data QC spliced timeline has seamless continuous dt (max_dt=" + std::to_string(max_dt_s) + " s)");
+
+    // Verify all 3 marker cases: before artifact stays at 0.5 min, inside artifact relocates to splice (1.0 min), after artifact shifts earlier by ~0.2 min
+    bool found_pre = false, found_relocated = false, found_shifted_stim = false;
+    for (const auto& m : qres.working_markers) {
+        if (m.name == "PreMarker" && std::abs(m.time_min - 0.5) < 1e-4) found_pre = true;
+        if (m.name == "ArtMarker" && std::abs(m.time_min - qres.splice_times_min[0]) < 1e-6) found_relocated = true;
+        if (m.name == "Stim" && std::abs(m.time_min - (orig_stim_min - 0.2)) < 0.01) found_shifted_stim = true;
+    }
+    expect(found_pre, "Marker before removed interval stays at exact original timestamp (0.5 min)");
+    expect(found_relocated, "Marker covered by removed interval is relocated to exact splice point (~1.0 min)");
+    expect(found_shifted_stim, "Data QC shifts post-artifact marker to match spliced timestamp");
+
+    // Verify artifact spike is gone and post-jump plateau is aligned back near pre-jump baseline
+    const auto& q470 = qres.recording.columns.at("CH1-470");
+    double max_val = -1e9;
+    std::vector<double> pre_vals, post_vals;
+    for (size_t i = 0; i < qres.recording.time_min.size(); ++i) {
+        max_val = std::max(max_val, q470[i]);
+        double tm = qres.recording.time_min[i];
+        if (tm >= 0.7 && tm <= 0.95) pre_vals.push_back(q470[i]);
+        if (tm >= 1.05 && tm <= 1.30) post_vals.push_back(q470[i]);
+    }
+    double pre_med = aaplot::nan_median(pre_vals);
+    double post_med = aaplot::nan_median(post_vals);
+    expect(max_val < 500.0, "Excised 999.0 artifact spike is completely removed");
+    expect(std::abs(post_med - pre_med) < 2.0,
+           "Signal jump correction aligns post-jump median onto preceding baseline (diff=" + std::to_string(std::abs(post_med - pre_med)) + ")");
+
+    // Verify .aafpa session binary save/load preserves qc_config non-destructively
+    st.qc_config = qc;
+    fs::path sess_p = dir / "test_qc.aafpa";
+    aaplot::save_session_binary(sess_p, st);
+    auto reloaded = aaplot::load_session_binary(sess_p);
+    expect(reloaded.has_value() &&
+           reloaded->qc_config.artifact_removals.size() == 1 &&
+           reloaded->qc_config.jump_corrections.size() == 1 &&
+           reloaded->qc_config.jump_corrections[0].apply_to_end == true &&
+           reloaded->recording.time_min.size() == st.recording.time_min.size(),
+           "Binary .aafpa session preserves Data QC rules non-destructively alongside untouched raw recording");
+
+    // Verify Bleaching & Motion Correction runs cleanly on the QC-processed recording
+    aaplot::RwdProcessingConfig pcfg;
+    pcfg.source_channel = "CH1";
+    pcfg.range_start_min = qres.recording.time_min.front();
+    pcfg.range_end_min = qres.recording.time_min.back();
+    pcfg.analysis_wavelength = "470";
+    pcfg.reference_wavelength = "410";
+    pcfg.combine_mode = "Regression";
+    pcfg.offsets["410"] = 0.0;
+    pcfg.offsets["470"] = 0.0;
+    pcfg.fitting_baselines["410"] = 100.0;
+    pcfg.fitting_baselines["470"] = 200.0;
+    pcfg.exclude_marker_windows = false;
+    auto proc = aaplot::process_rwd_data(qres.recording, pcfg, qres.working_markers);
+    expect(proc.analysis_trace.size() == qres.recording.time_min.size(),
+           "Bleaching & motion correction pipeline runs cleanly on QC-processed recording");
+}
+
+void test_saved_analysis_discovery_and_auto_restore(const fs::path& tmp) {
+    fs::path dir = tmp / "SavedRestoreTest";
+    create_synthetic_rwd_folder(dir);
+    auto st = aaplot::load_recording_session_auto(dir, true);
+
+    // Apply QC + custom fit + norm + event analysis and export
+    aaplot::RwdDataQcConfig qc;
+    qc.artifact_removals.push_back({0.2, 0.3, "TestArt"});
+    auto qres = aaplot::apply_data_qc(st.recording, st.working_markers, qc);
+
+    aaplot::RwdProcessingConfig pcfg;
+    pcfg.source_channel = "CH1";
+    pcfg.range_start_min = 0.4;
+    pcfg.range_end_min = 2.6;
+    pcfg.analysis_wavelength = "470";
+    pcfg.reference_wavelength = "410";
+    pcfg.combine_mode = "Regression";
+    pcfg.bleaching_form = "additive";
+    pcfg.exclude_marker_windows = false;
+    pcfg.offsets["410"] = 5.0;
+    pcfg.offsets["470"] = 12.0;
+    pcfg.fitting_baselines["410"] = 105.0;
+    pcfg.fitting_baselines["470"] = 212.0;
+    pcfg.fit_models["410"] = "linear";
+    pcfg.fit_models["470"] = "single_exponential";
+    pcfg.fit_regions_min["470"] = {{0.0, 1.0}, {1.8, 2.8}};
+
+    auto proc = aaplot::process_rwd_data(qres.recording, pcfg, qres.working_markers);
+    aaplot::RwdNormConfig ncfg;
+    ncfg.baseline_start_min = 0.0;
+    ncfg.baseline_end_min = 0.8;
+    ncfg.display_smooth_s = 0.4;
+    auto norm = aaplot::calculate_rwd_normalization(proc, ncfg);
+
+    aaplot::RwdEventConfig ecfg;
+    ecfg.signal_keys = {"MotionCorrected", "470"};
+    ecfg.selected_markers = qres.working_markers;
+    ecfg.pre_seconds = 6.0;
+    ecfg.post_seconds = 18.0;
+    ecfg.baseline_seconds = 4.0;
+    ecfg.smooth_s = 0.5;
+    ecfg.downsample_enabled = true;
+    ecfg.downsample_mode = "points";
+    ecfg.downsample_value = 4.0;
+    auto ev = aaplot::calculate_rwd_events(proc, ecfg);
+
+    aaplot::RwdExportOptions eopts;
+    eopts.export_event_dff_csv = true;
+    eopts.export_event_zscore_csv = true;
+    eopts.raw_working_markers = st.working_markers;
+    auto out_dir = aaplot::export_rwd_tables_and_json(qres.recording, proc, &norm, &ev, qres.working_markers, eopts);
+
+    // Delete .aafpa cache so we test pure auto-discovery from output_*/analysis_params.json
+    auto sess_file = aaplot::get_analysis_directory(dir) / aaplot::kSessionBinaryFilename;
+    if (fs::exists(sess_file)) fs::remove(sess_file);
+
+    auto found = aaplot::discover_saved_analyses(dir);
+    expect(found.size() == 1 && found[0].has_full_snapshot && found[0].has_qc && found[0].channel == "CH1",
+           "discover_saved_analyses detects exported analysis_params.json with full snapshot & QC flag");
+
+    auto auto_st = aaplot::load_recording_session_auto(dir, false);
+    expect(auto_st.has_saved_config && auto_st.restored_analysis_source == out_dir.filename().string(),
+           "load_recording_session_auto automatically imports analysis_params.json when .aafpa is absent");
+    expect(auto_st.qc_config.artifact_removals.size() == 1 &&
+           std::abs(auto_st.qc_config.artifact_removals[0].start_min - 0.2) < 1e-6,
+           "Auto-restored session restores Data QC artifact removal rules");
+    expect(auto_st.processing_config.fit_models.at("470") == "single_exponential" &&
+           auto_st.processing_config.fit_models.at("410") == "linear" &&
+           std::abs(auto_st.processing_config.offsets.at("470") - 12.0) < 1e-6 &&
+           std::abs(auto_st.processing_config.range_start_min - 0.4) < 1e-6,
+           "Auto-restored session restores custom fit models, offsets, and valid range");
+    expect(std::abs(auto_st.norm_config.baseline_end_min - 0.8) < 1e-6 &&
+           std::abs(auto_st.norm_config.display_smooth_s - 0.4) < 1e-6,
+           "Auto-restored session restores Full-Trace baseline & display smooth");
+    expect(auto_st.event_has_result &&
+           std::abs(auto_st.event_pre_s - 6.0) < 1e-6 &&
+           std::abs(auto_st.event_smooth_s - 0.5) < 1e-6 &&
+           auto_st.event_downsample_enabled &&
+           std::abs(auto_st.event_downsample_value - 4.0) < 1e-6,
+           "Auto-restored session restores Event window, smooth/downsample, and auto-event flag");
+    expect(auto_st.saved_fits.count("470") == 1 && auto_st.saved_fits.count("410") == 1,
+           "Auto-restored session restores saved bleaching fit parameters");
+
+    // Edit parameter & re-export to verify Edit -> Re-Save roundtrip
+    ecfg.smooth_s = 1.5;
+    auto ev2 = aaplot::calculate_rwd_events(proc, ecfg);
+    auto out_dir2 = aaplot::export_rwd_tables_and_json(qres.recording, proc, &norm, &ev2, qres.working_markers, eopts);
+    expect(out_dir2 == out_dir, "Re-export updates the same output folder cleanly without duplicates");
+    auto reloaded_edit = aaplot::load_saved_rwd_analysis(out_dir2 / "analysis_params.json", st.recording);
+    expect(std::abs(reloaded_edit.event_smooth_s - 1.5) < 1e-6,
+           "Edited & re-saved analysis_params.json persists updated parameter cleanly");
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -597,6 +877,9 @@ int main(int argc, char* argv[]) {
     try {
         test_rwd_pipeline_and_binary_cache(tmp);
         test_valid_range_crop_preserves_fit_and_motion(tmp);
+        test_event_post_smooth_downsample_and_auto_time_unit(tmp);
+        test_data_qc_artifact_remove_and_jump_correction(tmp);
+        test_saved_analysis_discovery_and_auto_restore(tmp);
         test_inper_direct_in_memory_load(tmp);
         test_multi_source_fiber_batch(tmp);
     } catch (const std::exception& e) {

@@ -126,13 +126,15 @@ int main(int argc, char* argv[]) {
     app.setApplicationVersion("1.0.0");
 
     aaplot::MainWindow win;
-    win.show();
     if (argc >= 3 && std::string(argv[1]) == "--smoke-render") {
+        win.resize(1600, 960);
+        win.show();
         if (argc >= 4) win.selectPage(std::atoi(argv[3]));
         app.processEvents();
         QPixmap pm = win.grab();
         pm.save(QString::fromLocal8Bit(argv[2]));
         return 0;
     }
+    win.showMaximized();
     return app.exec();
 }

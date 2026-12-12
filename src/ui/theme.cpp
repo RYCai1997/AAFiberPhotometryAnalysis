@@ -1,15 +1,52 @@
 #include "ui/theme.hpp"
 
+#include <QDir>
+#include <QFile>
 #include <QFont>
 #include <QPalette>
 #include <QStyleFactory>
 
 namespace aaplot {
 
+namespace {
+
+QString write_ui_icon_svg(const QString& filename, const char* svg_bytes) {
+    QString path = QDir::tempPath() + "/" + filename;
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(svg_bytes);
+        f.close();
+    }
+    return path.replace('\\', '/');
+}
+
+} // namespace
+
 void apply_app_theme(QApplication& app, ThemeMode mode) {
     app.setStyle(QStyleFactory::create("Fusion"));
     QFont base_font("Segoe UI", 9);
     app.setFont(base_font);
+
+    const QString arrow_light = write_ui_icon_svg(
+        "aafpa_arrow_light.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'>"
+        "<path d='M2.5 4.25 L6 7.75 L9.5 4.25' fill='none' stroke='#475569' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>");
+    const QString arrow_dark = write_ui_icon_svg(
+        "aafpa_arrow_dark.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'>"
+        "<path d='M2.5 4.25 L6 7.75 L9.5 4.25' fill='none' stroke='#CBD5E1' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>");
+    const QString check_light = write_ui_icon_svg(
+        "aafpa_check_light.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'>"
+        "<path d='M2.2 6.2 L4.8 8.8 L9.8 3.2' fill='none' stroke='#FFFFFF' stroke-width='2.0' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>");
+    const QString check_dark = write_ui_icon_svg(
+        "aafpa_check_dark.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'>"
+        "<path d='M2.2 6.2 L4.8 8.8 L9.8 3.2' fill='none' stroke='#020617' stroke-width='2.0' stroke-linecap='round' stroke-linejoin='round'/>"
+        "</svg>");
 
     if (mode == ThemeMode::Light) {
         QPalette pal;
@@ -27,7 +64,7 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
         pal.setColor(QPalette::PlaceholderText, QColor(148, 163, 184));
         app.setPalette(pal);
 
-        app.setStyleSheet(R"(
+        app.setStyleSheet(QString(R"(
             QMainWindow, QDialog { background-color: #F1F5F9; color: #0F172A; }
             QWidget { color: #0F172A; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
             QScrollArea, QScrollArea > QWidget > QWidget { background-color: transparent; border: none; }
@@ -76,10 +113,23 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
             QSpinBox QLineEdit:disabled, QDoubleSpinBox QLineEdit:disabled, QAbstractSpinBox QLineEdit:disabled {
                 background-color: transparent; border: none; padding: 0px; margin: 0px; color: #94A3B8;
             }
+            QComboBox { padding: 3px 4px 3px 7px; }
+            QComboBox::drop-down {
+                subcontrol-origin: border; subcontrol-position: top right;
+                background-color: #F1F5F9; border-left: 1px solid #CBD5E1;
+                border-top-right-radius: 5px; border-bottom-right-radius: 5px; width: 20px;
+            }
+            QComboBox::down-arrow { image: url(%1); width: 11px; height: 11px; }
             QComboBox QAbstractItemView {
                 background-color: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1;
                 selection-background-color: #0D9488; selection-color: #FFFFFF;
             }
+            QCheckBox { spacing: 6px; color: #0F172A; }
+            QCheckBox::indicator {
+                width: 15px; height: 15px; border-radius: 4px;
+                border: 1px solid #94A3B8; background-color: #FFFFFF;
+            }
+            QCheckBox::indicator:checked { background-color: #0D9488; border-color: #0D9488; image: url(%2); }
             QPushButton {
                 background-color: #FFFFFF; color: #1E293B; border: 1px solid #CBD5E1;
                 border-radius: 7px; padding: 5px 11px; font-weight: 600;
@@ -118,7 +168,7 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
                 background-color: #CCFBF1; color: #0F766E; border-radius: 10px; padding: 2px 9px;
                 font-size: 10px; font-weight: 700;
             }
-        )");
+        )").arg(arrow_light, check_light));
     } else {
         // Complete dark QPalette so NO native Qt6 widget/viewport/popup/header ever flashes bright white!
         QPalette pal;
@@ -141,7 +191,7 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
         pal.setColor(QPalette::Disabled, QPalette::WindowText, QColor(100, 116, 139));
         app.setPalette(pal);
 
-        app.setStyleSheet(R"(
+        app.setStyleSheet(QString(R"(
             QMainWindow, QDialog { background-color: #0B1120; color: #E2E8F0; }
             QWidget { color: #E2E8F0; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
             QScrollArea, QScrollArea > QWidget > QWidget, QAbstractScrollArea::viewport {
@@ -192,7 +242,13 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
             QSpinBox QLineEdit:disabled, QDoubleSpinBox QLineEdit:disabled, QAbstractSpinBox QLineEdit:disabled {
                 background-color: transparent; border: none; padding: 0px; margin: 0px; color: #64748B;
             }
-            QComboBox::drop-down { background-color: #1E293B; border-left: 1px solid #334155; border-top-right-radius: 5px; border-bottom-right-radius: 5px; width: 20px; }
+            QComboBox { padding: 3px 4px 3px 7px; }
+            QComboBox::drop-down {
+                subcontrol-origin: border; subcontrol-position: top right;
+                background-color: #1E293B; border-left: 1px solid #334155;
+                border-top-right-radius: 5px; border-bottom-right-radius: 5px; width: 20px;
+            }
+            QComboBox::down-arrow { image: url(%1); width: 11px; height: 11px; }
             QComboBox QAbstractItemView {
                 background-color: #0F172A; color: #F1F5F9; border: 1px solid #334155;
                 selection-background-color: #14B8A6; selection-color: #020617;
@@ -202,7 +258,7 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
                 width: 15px; height: 15px; border-radius: 4px;
                 border: 1px solid #475569; background-color: #0F172A;
             }
-            QCheckBox::indicator:checked { background-color: #14B8A6; border-color: #14B8A6; }
+            QCheckBox::indicator:checked { background-color: #14B8A6; border-color: #14B8A6; image: url(%2); }
             QPushButton {
                 background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155;
                 border-radius: 7px; padding: 5px 11px; font-weight: 600;
@@ -252,7 +308,7 @@ void apply_app_theme(QApplication& app, ThemeMode mode) {
                 background-color: #134E4A; color: #5EEAD4; border-radius: 10px; padding: 2px 9px;
                 font-size: 10px; font-weight: 700;
             }
-        )");
+        )").arg(arrow_dark, check_dark));
     }
 }
 

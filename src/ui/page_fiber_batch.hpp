@@ -50,6 +50,8 @@ private slots:
     void openOutputFolder();
 
 private:
+    QString effectiveTimeUnit() const;
+    void applyResolvedTimeUnit(const QString& next_u, bool refresh_preview);
     void executeBatch(bool save_to_disk);
     void refreshQueueTable();
     void updateDetectedFiltersFromQueue();
@@ -77,6 +79,7 @@ private:
     QComboBox* align_marker_combo_ = nullptr;
     QCheckBox* pool_trials_chk_ = nullptr;
     QComboBox* time_unit_combo_ = nullptr;
+    QComboBox* preview_x_unit_combo_ = nullptr;
     QString prev_time_unit_ = "s";
     QComboBox* color_combo_ = nullptr;
     QCheckBox* sem_chk_ = nullptr;

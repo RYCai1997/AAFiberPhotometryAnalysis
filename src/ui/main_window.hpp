@@ -2,6 +2,7 @@
 
 #include "core/fiber_pretreatment.hpp"
 #include "ui/page_data_input.hpp"
+#include "ui/page_data_qc.hpp"
 #include "ui/page_fiber_batch.hpp"
 #include "ui/page_marker_check.hpp"
 #include "ui/page_single_trace.hpp"
@@ -31,9 +32,13 @@ private slots:
     void showUserGuide();
     void onSessionLoaded(const SessionState& st);
     void onMarkersUpdated(const std::vector<RwdMarker>& markers);
+    void onQcUpdated(const RwdDataQcConfig& qc_cfg, bool persist_now);
+    void onSavedAnalysisLoaded(const LoadedSavedAnalysis& saved);
     void onSessionStateChanged(const SessionState& st);
 
 private:
+    SessionState buildQcAppliedSession(const SessionState& raw_st) const;
+    void updateSessionStatusLabel();
     void schedulePersistSessionBinary();
     void runSerializedSessionSave();
     void applyThemeToAll(ThemeMode mode);
@@ -44,6 +49,7 @@ private:
     bool save_in_flight_ = false;
     bool save_pending_ = false;
     bool markers_dirty_ = false;
+    bool qc_dirty_ = false;
 
     QStackedWidget* stack_ = nullptr;
     std::vector<QPushButton*> nav_buttons_;
@@ -52,6 +58,7 @@ private:
 
     PageDataInput* page_data_input_ = nullptr;
     PageMarkerCheck* page_marker_check_ = nullptr;
+    PageDataQc* page_data_qc_ = nullptr;
     PageSingleTrace* page_single_trace_ = nullptr;
     PageFiberBatch* page_fiber_batch_ = nullptr;
 };

@@ -132,7 +132,7 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
     out_dir_edit_ = new QLineEdit();
     out_dir_edit_->setPlaceholderText("Choose batch output folder...");
     out_dir_edit_->setText(qs.value("batch_output_dir", "").toString());
-    auto* b_out = new QPushButton("..."); b_out->setFixedWidth(34);
+    auto* b_out = new QPushButton("..."); b_out->setFixedWidth(38);
     out_r->addWidget(out_dir_edit_, 1); out_r->addWidget(b_out);
 
     out_preview_lbl_ = new QLabel("Auto subfolder: <Parent>_<Metric>_<Event>_<Channel>_<Wavelength>");
@@ -177,6 +177,7 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
     cf->setSpacing(6);
 
     time_unit_combo_ = new QComboBox();
+    time_unit_combo_->addItem("Auto", "auto");
     time_unit_combo_->addItem("Seconds (s)", "s");
     time_unit_combo_->addItem("Minutes (min)", "min");
     time_unit_combo_->addItem("Hours (h)", "h");
@@ -271,7 +272,7 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
 
     dash_lw_spin_ = new QDoubleSpinBox(); dash_lw_spin_->setRange(0.2, 10.0); dash_lw_spin_->setDecimals(2); dash_lw_spin_->setValue(5.0); dash_lw_spin_->setSuffix(" pt");
     dash_color_btn_ = new QPushButton("#000000");
-    dash_color_btn_->setFixedWidth(82);
+    dash_color_btn_->setFixedWidth(88);
     auto* dash_r1 = new QHBoxLayout();
     dash_r1->addWidget(new QLabel("Width:")); dash_r1->addWidget(dash_lw_spin_, 1);
     dash_r1->addWidget(dash_color_btn_, 0);
@@ -290,7 +291,7 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
 
     shadow_alpha_spin_ = new QDoubleSpinBox(); shadow_alpha_spin_->setRange(0.0, 100.0); shadow_alpha_spin_->setDecimals(0); shadow_alpha_spin_->setValue(25.0); shadow_alpha_spin_->setSuffix(" %");
     shadow_color_btn_ = new QPushButton("#94A3B8");
-    shadow_color_btn_->setFixedWidth(82);
+    shadow_color_btn_->setFixedWidth(88);
     auto* sh_row = new QHBoxLayout();
     sh_row->addWidget(new QLabel("Opacity:")); sh_row->addWidget(shadow_alpha_spin_, 1);
     sh_row->addWidget(shadow_color_btn_, 0);
@@ -316,7 +317,7 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
         sp->setDecimals(1);
         sp->setValue(def_pt);
         sp->setSuffix(" pt");
-        sp->setFixedWidth(74);
+        sp->setFixedWidth(82);
         auto* row = new QHBoxLayout();
         row->setSpacing(5);
         row->addWidget(cb, 1);
@@ -356,10 +357,29 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
     bot_split->addWidget(p_scroll);
 
     auto* rtabs = new QTabWidget();
+    auto* preview_tab = new QWidget();
+    auto* pv_lay = new QVBoxLayout(preview_tab);
+    pv_lay->setContentsMargins(4, 4, 4, 4);
+    pv_lay->setSpacing(4);
+    auto* pv_top = new QHBoxLayout();
+    auto* pv_hint = new QLabel("Ctrl+Wheel: Zoom Preview");
+    pv_hint->setProperty("pageDesc", true);
+    preview_x_unit_combo_ = new QComboBox();
+    preview_x_unit_combo_->addItem("Auto", "auto");
+    preview_x_unit_combo_->addItem("s", "s");
+    preview_x_unit_combo_->addItem("min", "min");
+    preview_x_unit_combo_->addItem("h", "h");
+    preview_x_unit_combo_->setFixedWidth(112);
+    pv_top->addWidget(pv_hint, 1);
+    pv_top->addWidget(new QLabel("X Unit:"));
+    pv_top->addWidget(preview_x_unit_combo_);
+    pv_lay->addLayout(pv_top);
+
     plot_view_ = new ScrollablePlotView();
     plot_view_->canvas()->setXUnit("s");
     plot_view_->setFixedFigurePreviewMode(true, 960, 720, 0.60);
-    rtabs->addTab(plot_view_, "Batch Plot Preview");
+    pv_lay->addWidget(plot_view_, 1);
+    rtabs->addTab(preview_tab, "Batch Plot Preview");
 
     metrics_tbl_ = new QTableWidget(0, 5);
     metrics_tbl_->setHorizontalHeaderLabels({"Animal / Channel", "Source", "Trials", "AUC", "Mean"});
@@ -417,6 +437,11 @@ PageFiberBatch::PageFiberBatch(QWidget* parent) : QWidget(parent) {
         updateOutputPreviewLabel();
     });
     connect(time_unit_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &PageFiberBatch::onTimeUnitChanged);
+    connect(preview_x_unit_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (time_unit_combo_->currentIndex() != idx) {
+            time_unit_combo_->setCurrentIndex(idx);
+        }
+    });
     connect(aspect_preset_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &PageFiberBatch::onAspectPresetChanged);
     connect(auto_scale_btn_, &QPushButton::clicked, this, &PageFiberBatch::applyAutoScale);
 
@@ -722,9 +747,20 @@ void PageFiberBatch::pickShadowColor() {
     }
 }
 
-void PageFiberBatch::onTimeUnitChanged() {
-    QString next_u = time_unit_combo_->currentData().toString();
-    if (next_u == prev_time_unit_) return;
+QString PageFiberBatch::effectiveTimeUnit() const {
+    QString sel = time_unit_combo_->currentData().toString();
+    if (sel != "auto") return sel;
+    if (last_result_ && last_result_->common_time_s.size() >= 2) {
+        return choose_auto_time_unit(last_result_->common_time_s.back() - last_result_->common_time_s.front());
+    }
+    return prev_time_unit_;
+}
+
+void PageFiberBatch::applyResolvedTimeUnit(const QString& next_u, bool refresh_preview) {
+    if (next_u == prev_time_unit_) {
+        if (refresh_preview) refreshPreviewFromLastResult();
+        return;
+    }
     double old_div = batch_time_unit_divisor(prev_time_unit_.toStdString());
     double new_div = batch_time_unit_divisor(next_u.toStdString());
     double scale = old_div / new_div;
@@ -754,8 +790,17 @@ void PageFiberBatch::onTimeUnitChanged() {
         last_result_->auto_x_min *= scale;
         last_result_->auto_x_max *= scale;
         last_result_->auto_x_step *= scale;
-        refreshPreviewFromLastResult();
+        if (refresh_preview) refreshPreviewFromLastResult();
     }
+}
+
+void PageFiberBatch::onTimeUnitChanged() {
+    if (preview_x_unit_combo_ && preview_x_unit_combo_->currentIndex() != time_unit_combo_->currentIndex()) {
+        preview_x_unit_combo_->blockSignals(true);
+        preview_x_unit_combo_->setCurrentIndex(time_unit_combo_->currentIndex());
+        preview_x_unit_combo_->blockSignals(false);
+    }
+    applyResolvedTimeUnit(effectiveTimeUnit(), true);
 }
 
 void PageFiberBatch::applyAutoScale() {
@@ -783,7 +828,7 @@ FiberBatchConfig PageFiberBatch::readConfigFromUi(bool auto_scale) const {
     cfg.channel_filter = currentChannelFilter();
     cfg.align_marker_name = currentMarkerFilter();
     cfg.pool_individual_trials = pool_trials_chk_->isChecked();
-    cfg.time_unit = time_unit_combo_->currentData().toString().toStdString();
+    cfg.time_unit = effectiveTimeUnit().toStdString();
     cfg.color_scheme = color_combo_->currentText().toStdString();
     cfg.show_sem_band = sem_chk_->isChecked();
     cfg.plot_width_in = w_spin_->value();
@@ -891,13 +936,21 @@ void PageFiberBatch::executeBatch(bool save_to_disk) {
             QMetaObject::invokeMethod(this, [this, cfg, save_to_disk, res = std::move(res)]() mutable {
                 try {
                     last_result_ = res;
+                    if (last_result_->common_time_s.size() >= 2) {
+                        QString auto_u = choose_auto_time_unit(last_result_->common_time_s.back() - last_result_->common_time_s.front());
+                        time_unit_combo_->setItemText(0, QString("Auto (%1)").arg(auto_u));
+                        if (preview_x_unit_combo_) preview_x_unit_combo_->setItemText(0, QString("Auto (%1)").arg(auto_u));
+                        if (time_unit_combo_->currentData().toString() == "auto" && auto_u != prev_time_unit_) {
+                            applyResolvedTimeUnit(auto_u, false);
+                        }
+                    }
                     if (!user_manual_scale_) {
-                        xmin_spin_->setValue(res.auto_x_min);
-                        xmax_spin_->setValue(res.auto_x_max);
-                        xstep_spin_->setValue(std::max(0.001, res.auto_x_step));
-                        ymin_spin_->setValue(res.auto_y_min);
-                        ymax_spin_->setValue(res.auto_y_max);
-                        ystep_spin_->setValue(std::max(0.01, res.auto_y_step));
+                        xmin_spin_->setValue(last_result_->auto_x_min);
+                        xmax_spin_->setValue(last_result_->auto_x_max);
+                        xstep_spin_->setValue(std::max(0.001, last_result_->auto_x_step));
+                        ymin_spin_->setValue(last_result_->auto_y_min);
+                        ymax_spin_->setValue(last_result_->auto_y_max);
+                        ystep_spin_->setValue(std::max(0.01, last_result_->auto_y_step));
                     }
                     auto eff_cfg = readConfigFromUi(!user_manual_scale_);
                     auto [fw, fh] = compute_fiber_batch_canvas_size(eff_cfg);

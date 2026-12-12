@@ -27,7 +27,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // Sidebar navigation
     auto* sidebar = new QFrame(central);
     sidebar->setObjectName("NavSidebar");
-    sidebar->setFixedWidth(238);
+    sidebar->setFixedWidth(248);
     auto* sv = new QVBoxLayout(sidebar);
     sv->setContentsMargins(12, 16, 12, 14);
     sv->setSpacing(6);
@@ -60,7 +60,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     add_section("SINGLE RECORDING ANALYSIS");
     add_nav("1. Data Input", 0);
     add_nav("2. Marker Check", 1);
-    add_nav("3. Single Trace Analysis", 2);
+    add_nav("3. Data QC", 2);
+    add_nav("4. Single Trace Analysis", 3);
 
     sv->addSpacing(10);
     auto* div = new QFrame(sidebar);
@@ -70,7 +71,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     sv->addSpacing(4);
 
     add_section("BATCH ANALYSIS");
-    add_nav("4. Fiber Trace Batch", 3);
+    add_nav("5. Fiber Trace Batch", 4);
 
     sv->addStretch(1);
 
@@ -98,11 +99,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     stack_ = new QStackedWidget(central);
     page_data_input_ = new PageDataInput(stack_);
     page_marker_check_ = new PageMarkerCheck(stack_);
+    page_data_qc_ = new PageDataQc(stack_);
     page_single_trace_ = new PageSingleTrace(stack_);
     page_fiber_batch_ = new PageFiberBatch(stack_);
 
     stack_->addWidget(page_data_input_);
     stack_->addWidget(page_marker_check_);
+    stack_->addWidget(page_data_qc_);
     stack_->addWidget(page_single_trace_);
     stack_->addWidget(page_fiber_batch_);
     root->addWidget(stack_, 1);
@@ -112,7 +115,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // Wire workflow signals
     connect(page_data_input_, &PageDataInput::sessionLoaded, this, &MainWindow::onSessionLoaded);
     connect(page_data_input_, &PageDataInput::goToMarkerCheck, this, [this]() { selectPage(1); });
-    connect(page_data_input_, &PageDataInput::goToSingleTrace, this, [this]() { selectPage(2); });
+    connect(page_data_input_, &PageDataInput::goToSingleTrace, this, [this]() { selectPage(3); });
 
     connect(page_marker_check_, &PageMarkerCheck::markersUpdated, this, &MainWindow::onMarkersUpdated);
     connect(page_marker_check_, &PageMarkerCheck::goToSingleTrace, this, [this]() {
@@ -120,10 +123,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             markers_dirty_ = false;
             schedulePersistSessionBinary();
         }
-        selectPage(2);
+        selectPage(2); // Proceed to Step 3: Data QC
+    });
+
+    connect(page_data_qc_, &PageDataQc::qcUpdated, this, &MainWindow::onQcUpdated);
+    connect(page_data_qc_, &PageDataQc::goToSingleTrace, this, [this]() {
+        if (markers_dirty_ || qc_dirty_) {
+            markers_dirty_ = false;
+            qc_dirty_ = false;
+            schedulePersistSessionBinary();
+        }
+        selectPage(3);
     });
 
     connect(page_single_trace_, &PageSingleTrace::sessionStateChanged, this, &MainWindow::onSessionStateChanged);
+    connect(page_single_trace_, &PageSingleTrace::savedAnalysisLoaded, this, &MainWindow::onSavedAnalysisLoaded);
 
     // Debounced, strictly serialized .aafpa persistence (prevents concurrent multi-100MB snapshots & .tmp file races!)
     save_debounce_timer_ = new QTimer(this);
@@ -137,11 +151,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     applyThemeToAll(saved_theme == "dark" ? ThemeMode::Dark : ThemeMode::Light);
 
     selectPage(0);
-    statusBar()->showMessage("Ready — Select a recording folder in Step 1 (Data Input) or open Step 4 (Fiber Trace Batch).");
+    statusBar()->showMessage("Ready — Select a recording folder in Step 1 (Data Input) or open Step 5 (Fiber Trace Batch).");
 }
 
 void MainWindow::selectPage(int idx) {
     if (idx < 0 || idx >= stack_->count()) return;
+    if (idx == 3 && (markers_dirty_ || qc_dirty_)) {
+        markers_dirty_ = false;
+        qc_dirty_ = false;
+        schedulePersistSessionBinary();
+    }
     stack_->setCurrentIndex(idx);
     for (int i = 0; i < static_cast<int>(nav_buttons_.size()); ++i) {
         nav_buttons_[i]->setProperty("active", i == idx);
@@ -214,7 +233,14 @@ void MainWindow::showUserGuide() {
             <li><b>InjectionFinder:</b> Click <b>Auto-Detect Injection Artifact (InjectionFinder)...</b> to automatically detect high-frequency handling/injection artifacts in memory for both RWD and Inper recordings.</li>
         </ul>
 
-        <h2>Step 3: Single Trace Analysis</h2>
+        <h2>Step 3: Data QC (Pre-Bleaching Quality Control)</h2>
+        <ul>
+            <li><b>Artifact Removal (Delete &amp; Auto-Splice):</b> Specify one or more artifact intervals (in <code>min</code>, <code>s</code>, or <code>h</code>). Samples inside those intervals are excised before Bleaching Correction, subsequent samples &amp; markers shift seamlessly to fill the gap, and any marker covered by a removed interval is preserved at the splice point.</li>
+            <li><b>Signal Jump Correction:</b> Specify a preceding <b>Baseline Window</b> and a <b>Jump Window</b> (for all or selected channels/wavelengths). The shifted segment's median level is aligned back to the baseline median before Bleaching Correction (optionally extending to the end of the recording for permanent cable slips).</li>
+            <li>All Data QC rules are non-destructive and saved in <code>AAFiberPhotometry_session.aafpa</code>; raw data remains untouched.</li>
+        </ul>
+
+        <h2>Step 4: Single Trace Analysis</h2>
         <h3>Tab 1 — Fit (Recommended Top-to-Bottom Workflow)</h3>
         <ol>
             <li><b>1. Channel, Offset, F0 &amp; Bleaching Correction:</b>
@@ -247,7 +273,7 @@ void MainWindow::showUserGuide() {
             <li>All exported files are written inside <code>&lt;RecordingFolder&gt;/&lt;FolderName&gt;-Analysis/&lt;OutputSubfolder&gt;/</code>.</li>
         </ul>
 
-        <h2>Step 4: Fiber Trace Batch</h2>
+        <h2>Step 5: Fiber Trace Batch</h2>
         <ol>
             <li>Browse your project directory on the <b>right</b> pane (drag column headers to widen <code>Name</code> as needed) and transfer recording folders, <code>-Analysis</code> folders, or <code>event_trials_*.csv</code> files to the <b>left</b> queue using <b>&lt;- Add</b> or <b>&lt;- Scan Folder</b>.</li>
             <li>Batch Analysis exclusively loads Event Trial CSVs (<code>event_trials_*_zscore.csv</code> / <code>event_trials_*_dFF0.csv</code>) and ignores full-trace files.</li>
@@ -286,8 +312,42 @@ void MainWindow::applyThemeToAll(ThemeMode mode) {
     theme_btn_->setText(dark ? "Switch to Light Mode" : "Switch to Dark Mode");
     page_data_input_->setDarkMode(dark);
     page_marker_check_->setDarkMode(dark);
+    page_data_qc_->setDarkMode(dark);
     page_single_trace_->setDarkMode(dark);
     page_fiber_batch_->setDarkMode(dark);
+}
+
+SessionState MainWindow::buildQcAppliedSession(const SessionState& raw_st) const {
+    SessionState out = raw_st;
+    if (!raw_st.qc_config.empty() && !raw_st.recording.time_min.empty()) {
+        try {
+            auto qc_res = apply_data_qc(raw_st.recording, raw_st.working_markers, raw_st.qc_config);
+            out.recording = std::move(qc_res.recording);
+            out.working_markers = std::move(qc_res.working_markers);
+        } catch (...) {
+            // Fall back to raw recording if saved QC rules cannot be applied cleanly
+        }
+    }
+    return out;
+}
+
+void MainWindow::updateSessionStatusLabel() {
+    if (!current_session_) {
+        session_status_lbl_->setText("No active recording");
+        return;
+    }
+    QString qc_tag;
+    if (!current_session_->qc_config.empty()) {
+        qc_tag = QString(" | QC: %1A/%2J")
+                     .arg(current_session_->qc_config.artifact_removals.size())
+                     .arg(current_session_->qc_config.jump_corrections.size());
+    }
+    session_status_lbl_->setText(
+        QString("Active: %1\n%2 | %3 markers%4")
+            .arg(QString::fromStdString(current_session_->recording.folder.filename().string()))
+            .arg(QString::fromStdString(current_session_->recording.source_type))
+            .arg(current_session_->working_markers.size())
+            .arg(qc_tag));
 }
 
 void MainWindow::onSessionLoaded(const SessionState& st) {
@@ -295,19 +355,19 @@ void MainWindow::onSessionLoaded(const SessionState& st) {
     save_debounce_timer_->stop();
     save_pending_ = false;
     markers_dirty_ = false;
+    qc_dirty_ = false;
     page_marker_check_->clearSession();
+    page_data_qc_->clearSession();
     page_single_trace_->clearSession();
     current_session_.reset();
 
     current_session_ = st;
     page_marker_check_->setSession(*current_session_);
-    page_single_trace_->setSession(*current_session_);
+    page_data_qc_->setSession(*current_session_);
+    page_single_trace_->setRawWorkingMarkers(current_session_->working_markers);
+    page_single_trace_->setSession(buildQcAppliedSession(*current_session_));
 
-    session_status_lbl_->setText(
-        QString("Active: %1\n%2 | %3 markers")
-            .arg(QString::fromStdString(st.recording.folder.filename().string()))
-            .arg(QString::fromStdString(st.recording.source_type))
-            .arg(st.working_markers.size()));
+    updateSessionStatusLabel();
     statusBar()->showMessage(
         QString("Loaded %1 (%2) in %3 ms%4")
             .arg(QString::fromStdString(st.recording.folder.string()))
@@ -325,19 +385,94 @@ void MainWindow::onSessionLoaded(const SessionState& st) {
 void MainWindow::onMarkersUpdated(const std::vector<RwdMarker>& markers) {
     if (!current_session_) return;
     current_session_->working_markers = markers;
-    page_single_trace_->setWorkingMarkers(markers);
+    page_data_qc_->setWorkingMarkers(markers);
+    page_single_trace_->setRawWorkingMarkers(markers);
+    if (!current_session_->qc_config.empty() && !current_session_->recording.time_min.empty()) {
+        try {
+            auto qc_res = apply_data_qc(current_session_->recording, markers, current_session_->qc_config);
+            page_single_trace_->setWorkingMarkers(qc_res.working_markers);
+        } catch (...) {
+            page_single_trace_->setWorkingMarkers(markers);
+        }
+    } else {
+        page_single_trace_->setWorkingMarkers(markers);
+    }
     page_data_input_->displaySessionSummary(*current_session_);
-    session_status_lbl_->setText(
-        QString("Active: %1\n%2 | %3 markers")
-            .arg(QString::fromStdString(current_session_->recording.folder.filename().string()))
-            .arg(QString::fromStdString(current_session_->recording.source_type))
-            .arg(markers.size()));
-    // Mark dirty in memory only; persist to .aafpa when user clicks milestone button (e.g. '3. Single Trace Analysis ->')
+    updateSessionStatusLabel();
+    // Mark dirty in memory only; persist to .aafpa on milestone button
     markers_dirty_ = true;
 }
 
+void MainWindow::onQcUpdated(const RwdDataQcConfig& qc_cfg, bool persist_now) {
+    if (!current_session_) return;
+    current_session_->qc_config = qc_cfg;
+    current_session_->saved_fits.clear();
+    current_session_->has_saved_config = false;
+
+    SessionState qc_st = buildQcAppliedSession(*current_session_);
+    qc_st.has_saved_config = false;
+    qc_st.saved_fits.clear();
+    page_single_trace_->setRawWorkingMarkers(current_session_->working_markers);
+    page_single_trace_->setSession(qc_st);
+    updateSessionStatusLabel();
+
+    if (persist_now) {
+        qc_dirty_ = false;
+        schedulePersistSessionBinary();
+    } else {
+        qc_dirty_ = true;
+    }
+}
+
+void MainWindow::onSavedAnalysisLoaded(const LoadedSavedAnalysis& saved) {
+    if (!current_session_) return;
+    LoadedSavedAnalysis resolved = saved;
+    if (!saved.json_path.empty()) {
+        try {
+            resolved = load_saved_rwd_analysis(saved.json_path, current_session_->recording);
+        } catch (...) {}
+    }
+
+    apply_saved_analysis_to_session(*current_session_, resolved);
+    page_marker_check_->setSession(*current_session_);
+    page_data_qc_->setSession(*current_session_);
+    page_single_trace_->setRawWorkingMarkers(current_session_->working_markers);
+    page_single_trace_->setSession(buildQcAppliedSession(*current_session_));
+    page_data_input_->displaySessionSummary(*current_session_);
+    updateSessionStatusLabel();
+    schedulePersistSessionBinary();
+    statusBar()->showMessage(
+        QString("Restored saved analysis from %1 — inspect, edit, and re-export anytime.")
+            .arg(QString::fromStdString(resolved.suggested_output_name)),
+        6000);
+}
+
 void MainWindow::onSessionStateChanged(const SessionState& st) {
-    current_session_ = st;
+    if (!current_session_) {
+        current_session_ = st;
+    } else {
+        // Keep raw unmodified recording, raw working_markers, and qc_config intact so .aafpa stays non-destructive!
+        current_session_->has_saved_config = st.has_saved_config;
+        current_session_->processing_config = st.processing_config;
+        current_session_->norm_config = st.norm_config;
+        current_session_->event_pre_s = st.event_pre_s;
+        current_session_->event_post_s = st.event_post_s;
+        current_session_->event_base_s = st.event_base_s;
+        current_session_->event_pooled_sd = st.event_pooled_sd;
+        current_session_->event_z_mode = st.event_z_mode;
+        current_session_->event_smooth_s = st.event_smooth_s;
+        current_session_->event_downsample_enabled = st.event_downsample_enabled;
+        current_session_->event_downsample_mode = st.event_downsample_mode;
+        current_session_->event_downsample_value = st.event_downsample_value;
+        current_session_->event_has_result = st.event_has_result;
+        current_session_->event_signal_keys = st.event_signal_keys;
+        current_session_->event_marker_names = st.event_marker_names;
+        current_session_->event_heatmap_cmap = st.event_heatmap_cmap;
+        current_session_->event_heatmap_auto = st.event_heatmap_auto;
+        current_session_->event_heatmap_vmin = st.event_heatmap_vmin;
+        current_session_->event_heatmap_vmax = st.event_heatmap_vmax;
+        current_session_->saved_fits = st.saved_fits;
+    }
     schedulePersistSessionBinary();
 }
 

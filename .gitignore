@@ -1,8 +1,11 @@
 # Build outputs & bundled runtime binaries
 build/
 bin/
+dist/
+release/
 *.exe
 *.dll
+*.zip
 *.lib
 *.a
 *.o
