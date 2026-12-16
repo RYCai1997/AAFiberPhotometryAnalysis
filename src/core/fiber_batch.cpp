@@ -841,7 +841,7 @@ FiberBatchResult run_fiber_batch_analysis(
     }
     {
         std::ostringstream txt;
-        txt << "AAFiberPhotometryAnalysis v1.0 - Event Batch Summary\n"
+        txt << "AAFiberPhotometryAnalysis v1.1 - Event Batch Summary\n"
             << "Run time: " << current_timestamp_str() << "\n"
             << "Signal: " << cfg.signal_preference << " | Wavelength: " << cfg.wavelength_filter << "\n"
             << "Channel filter: " << (cfg.channel_filter.empty() ? "(All)" : cfg.channel_filter) << "\n"

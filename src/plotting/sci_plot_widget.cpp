@@ -953,7 +953,18 @@ void SciPlotCanvas::mousePressEvent(QMouseEvent* event) {
             double a = edit_regions_[i].first, b = edit_regions_[i].second;
             if (std::abs(dx - a) <= tol) { selected_region_ = static_cast<int>(i); drag_mode_ = DragMode::RegionLeft; drag_panel_ = 0; drag_reg_orig_a_ = a; drag_reg_orig_b_ = b; drag_reg_anchor_x_ = dx; setEditableRegions(edit_regions_, selected_region_); return; }
             if (std::abs(dx - b) <= tol) { selected_region_ = static_cast<int>(i); drag_mode_ = DragMode::RegionRight; drag_panel_ = 0; drag_reg_orig_a_ = a; drag_reg_orig_b_ = b; drag_reg_anchor_x_ = dx; setEditableRegions(edit_regions_, selected_region_); return; }
-            if (dx > a && dx < b) { selected_region_ = static_cast<int>(i); drag_mode_ = DragMode::RegionMove; drag_panel_ = 0; drag_reg_orig_a_ = a; drag_reg_orig_b_ = b; drag_reg_anchor_x_ = dx; setEditableRegions(edit_regions_, selected_region_); return; }
+            if (dx > a && dx < b && !region_create_enabled_) { selected_region_ = static_cast<int>(i); drag_mode_ = DragMode::RegionMove; drag_panel_ = 0; drag_reg_orig_a_ = a; drag_reg_orig_b_ = b; drag_reg_anchor_x_ = dx; setEditableRegions(edit_regions_, selected_region_); return; }
+        }
+        if (region_create_enabled_) {
+            drag_mode_ = DragMode::RegionCreate;
+            drag_panel_ = 0;
+            drag_reg_orig_a_ = dx;
+            drag_reg_orig_b_ = dx;
+            drag_reg_anchor_x_ = dx;
+            edit_regions_.assign(1, std::make_pair(dx, dx));
+            selected_region_ = 0;
+            setEditableRegions(edit_regions_, selected_region_);
+            return;
         }
     }
 
@@ -981,6 +992,15 @@ void SciPlotCanvas::mouseMoveEvent(QMouseEvent* event) {
         else { double w = drag_reg_orig_b_ - drag_reg_orig_a_; double na = std::clamp(drag_reg_orig_a_ + (dx - drag_reg_anchor_x_), init_xmin_, init_xmax_ - w); reg.first = na; reg.second = na + w; }
         setEditableRegions(edit_regions_, selected_region_);
         emit regionsModified(edit_regions_, selected_region_);
+        return;
+    }
+    if (drag_mode_ == DragMode::RegionCreate && selected_region_ >= 0 &&
+        selected_region_ < static_cast<int>(edit_regions_.size())) {
+        double dx = std::clamp(screenToDataX(0, pos.x()), init_xmin_, init_xmax_);
+        auto& reg = edit_regions_[static_cast<size_t>(selected_region_)];
+        reg.first = std::min(drag_reg_anchor_x_, dx);
+        reg.second = std::max(drag_reg_anchor_x_, dx);
+        setEditableRegions(edit_regions_, selected_region_);
         return;
     }
     if (drag_mode_ == DragMode::BoxZoom || drag_mode_ == DragMode::MarkerBoxSelect) { update(); return; }
@@ -1016,6 +1036,12 @@ void SciPlotCanvas::mouseReleaseEvent(QMouseEvent* event) {
                 setGroupXRange(panels_[static_cast<size_t>(drag_panel_)].x_group, nx0, nx1);
                 setPanelYRange(drag_panel_, ny0, ny1);
             }
+        }
+    } else if (drag_mode_ == DragMode::RegionCreate && selected_region_ >= 0 &&
+               selected_region_ < static_cast<int>(edit_regions_.size())) {
+        const auto& reg = edit_regions_[static_cast<size_t>(selected_region_)];
+        if (reg.second - reg.first > 1e-6) {
+            emit regionsModified(edit_regions_, selected_region_);
         }
     }
     drag_mode_ = DragMode::None; drag_panel_ = -1; unsetCursor(); update();

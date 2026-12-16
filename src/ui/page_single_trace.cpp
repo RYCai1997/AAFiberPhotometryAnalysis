@@ -804,6 +804,18 @@ QWidget* PageSingleTrace::buildTraceTab() {
     connect(base_mode_combo_, &QComboBox::currentIndexChanged, this, update_base_visibility);
     update_base_visibility();
 
+    // Keep the Events baseline hint in sync with the Trace baseline window.
+    auto refresh_event_base_hint = [this]() {
+        if (ev_trace_baseline_chk_ && ev_trace_baseline_chk_->isChecked()) updateEventBaselineMode();
+    };
+    connect(base_start_spin_, &QDoubleSpinBox::editingFinished, this, refresh_event_base_hint);
+    connect(base_end_spin_, &QDoubleSpinBox::editingFinished, this, refresh_event_base_hint);
+    connect(base_pre_s_spin_, &QDoubleSpinBox::editingFinished, this, refresh_event_base_hint);
+    connect(base_manual_unit_combo_, &QComboBox::currentIndexChanged, this,
+            [refresh_event_base_hint](int) { refresh_event_base_hint(); });
+    connect(base_mode_combo_, &QComboBox::currentIndexChanged, this,
+            [refresh_event_base_hint](int) { refresh_event_base_hint(); });
+
     calc_norm_btn_ = new QPushButton("Calculate dF/F0 && Z-score", norm_grp);
     calc_norm_btn_->setProperty("primary", true);
     connect(calc_norm_btn_, &QPushButton::clicked, this, &PageSingleTrace::calculateNormalization);
@@ -901,6 +913,20 @@ QWidget* PageSingleTrace::buildEventsTab() {
     eb_row->addWidget(ev_base_spin_, 1);
     eb_row->addWidget(ev_base_unit_combo_);
     pf->addRow("Baseline:", eb_row);
+
+    ev_trace_baseline_chk_ = new QCheckBox("Use 2. Trace baseline window instead", p_grp);
+    ev_trace_baseline_chk_->setToolTip(
+        "Checked: F0 and the Z-score baseline mean/SD come from the baseline window set in 2. Trace "
+        "(e.g. 0-20 min of the trace).\nUnchecked: the classic per-trial pre-stimulus window above.");
+    pf->addRow(ev_trace_baseline_chk_);
+    ev_trace_baseline_lbl_ = new QLabel(p_grp);
+    ev_trace_baseline_lbl_->setWordWrap(true);
+    ev_trace_baseline_lbl_->setEnabled(false);
+    pf->addRow(ev_trace_baseline_lbl_);
+    connect(ev_trace_baseline_chk_, &QCheckBox::toggled, this, [this](bool) {
+        if (updating_ui_) return;
+        updateEventBaselineMode();
+    });
 
     ev_zmode_combo_ = new QComboBox(p_grp);
     ev_zmode_combo_->addItem("Mean of Trial Z-scores", "mean_of_trials");
@@ -1261,6 +1287,8 @@ void PageSingleTrace::setSession(const SessionState& st) {
         ev_pre_spin_->setValue(st.event_pre_s);
         ev_post_spin_->setValue(st.event_post_s);
         ev_base_spin_->setValue(st.event_base_s);
+        ev_trace_baseline_chk_->setChecked(st.event_trace_baseline);
+        updateEventBaselineMode();
         ev_pooled_chk_->setChecked(st.event_pooled_sd);
         int zmi = ev_zmode_combo_->findData(QString::fromStdString(st.event_z_mode));
         if (zmi >= 0) ev_zmode_combo_->setCurrentIndex(zmi);
@@ -2026,6 +2054,25 @@ RwdProcessingConfig PageSingleTrace::readProcessingConfigFromUi() const {
     return cfg;
 }
 
+void PageSingleTrace::updateEventBaselineMode() {
+    if (!ev_trace_baseline_chk_) return;
+    const bool on = ev_trace_baseline_chk_->isChecked();
+    if (ev_base_spin_) ev_base_spin_->setEnabled(!on);
+    if (ev_base_unit_combo_) ev_base_unit_combo_->setEnabled(!on);
+    if (ev_trace_baseline_lbl_) {
+        if (on) {
+            const RwdNormConfig ncfg = readNormConfigFromUi();
+            ev_trace_baseline_lbl_->setText(
+                QString("Trace baseline: %1 - %2 min (from 2. Trace); the pre-stimulus seconds above are ignored.")
+                    .arg(ncfg.baseline_start_min, 0, 'f', 3)
+                    .arg(ncfg.baseline_end_min, 0, 'f', 3));
+        } else {
+            ev_trace_baseline_lbl_->setText("Per-trial baseline: the pre-stimulus window above.");
+        }
+    }
+    if (event_result_) refreshPlotsForCurrentTab(false);
+}
+
 RwdNormConfig PageSingleTrace::readNormConfigFromUi() const {
     RwdNormConfig cfg;
     if (base_mode_combo_->currentData().toString() == "pre_marker" && base_marker_combo_->count() > 0) {
@@ -2409,6 +2456,12 @@ void PageSingleTrace::calculateEvents() {
     ecfg.pre_seconds = ev_pre_spin_->value() * win_to_s;
     ecfg.post_seconds = ev_post_spin_->value() * win_to_s;
     ecfg.baseline_seconds = ev_base_spin_->value() * base_to_s;
+    ecfg.use_trace_baseline = ev_trace_baseline_chk_->isChecked();
+    if (ecfg.use_trace_baseline) {
+        const RwdNormConfig nb = readNormConfigFromUi();
+        ecfg.trace_baseline_start_min = nb.baseline_start_min;
+        ecfg.trace_baseline_end_min = nb.baseline_end_min;
+    }
     ecfg.pool_baseline_sd = ev_pooled_chk_->isChecked();
     ecfg.average_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
     ecfg.smooth_s = ev_smooth_s_spin_->value();
@@ -2923,6 +2976,7 @@ std::vector<PlotPanelSpec> PageSingleTrace::buildExportPreviewPanels(const QStri
         base_reg.color = QColor(14, 165, 233, 30);
         base_reg.border_color = QColor(14, 165, 233, 120);
         base_reg.label = "Base";
+        const bool global_base = event_result_->config.use_trace_baseline;
 
         PlotPanelSpec ed;
         ed.title = "Event Average — dF/F0 (%) (Mean ± SEM)";
@@ -2931,7 +2985,7 @@ std::vector<PlotPanelSpec> PageSingleTrace::buildExportPreviewPanels(const QStri
         ed.x_group = 1;
         ed.x_unit_override = event_unit;
         ed.vlines.push_back(zero_l);
-        ed.regions.push_back(base_reg);
+        if (!global_base) ed.regions.push_back(base_reg);
 
         PlotPanelSpec ez;
         ez.title = z_of_avg ? "Event Average — Z-score of Mean dF/F0" : "Event Average — Z-score (Mean ± SEM)";
@@ -2940,7 +2994,7 @@ std::vector<PlotPanelSpec> PageSingleTrace::buildExportPreviewPanels(const QStri
         ez.x_group = 1;
         ez.x_unit_override = event_unit;
         ez.vlines.push_back(zero_l);
-        ez.regions.push_back(base_reg);
+        if (!global_base) ez.regions.push_back(base_reg);
 
         bool any_trials = false;
         for (size_t si = 0; si < event_result_->signal_order.size(); ++si) {
@@ -3122,6 +3176,7 @@ SessionState PageSingleTrace::buildCurrentSessionState() const {
     st.event_pre_s = ev_pre_spin_->value() * win_to_s;
     st.event_post_s = ev_post_spin_->value() * win_to_s;
     st.event_base_s = ev_base_spin_->value() * base_to_s;
+    st.event_trace_baseline = ev_trace_baseline_chk_->isChecked();
     st.event_pooled_sd = ev_pooled_chk_->isChecked();
     st.event_z_mode = ev_zmode_combo_->currentData().toString().toStdString();
     st.event_smooth_s = ev_smooth_s_spin_->value();

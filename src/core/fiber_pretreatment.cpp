@@ -830,6 +830,7 @@ void save_session_binary(const std::filesystem::path& session_file, const Sessio
     };
     hdr["event_settings"] = {
         {"pre_s", state.event_pre_s}, {"post_s", state.event_post_s}, {"base_s", state.event_base_s},
+        {"trace_baseline", state.event_trace_baseline},
         {"pooled_sd", state.event_pooled_sd}, {"z_mode", state.event_z_mode},
         {"smooth_s", state.event_smooth_s},
         {"downsample_enabled", state.event_downsample_enabled},
@@ -1041,6 +1042,7 @@ std::optional<SessionState> load_session_binary(const std::filesystem::path& ses
         st.event_pre_s = es.value("pre_s", 5.0);
         st.event_post_s = es.value("post_s", 30.0);
         st.event_base_s = es.value("base_s", 5.0);
+        st.event_trace_baseline = es.value("trace_baseline", false);
         st.event_pooled_sd = es.value("pooled_sd", false);
         st.event_z_mode = es.value("z_mode", std::string("mean_of_trials"));
         st.event_smooth_s = es.value("smooth_s", 0.0);
@@ -2233,6 +2235,41 @@ RwdEventAnalysisResult calculate_rwd_events(const RwdProcessedData& proc, const 
         }
 
         EventSignalResult esr; esr.signal_key = sk; esr.signal_label = lbl; esr.export_prefix = pfx;
+
+        // Whole-trace baseline statistics (baseline window chosen in the Trace tab).
+        if (cfg.use_trace_baseline) {
+            std::vector<double> braw;
+            if (cfg.trace_baseline_end_min > cfg.trace_baseline_start_min) {
+                for (size_t i = 0; i < proc.relative_time_min.size(); ++i) {
+                    const double tm = proc.relative_time_min[i];
+                    if (tm >= cfg.trace_baseline_start_min - 1e-9 && tm <= cfg.trace_baseline_end_min + 1e-9 &&
+                        std::isfinite((*tp)[i])) {
+                        braw.push_back((*tp)[i]);
+                    }
+                }
+            }
+            if (braw.size() >= 20) {
+                const double g_f0 = nan_mean(braw);
+                if (std::isfinite(g_f0) && std::abs(g_f0) > 1e-12) {
+                    std::vector<double> gd;
+                    gd.reserve(braw.size());
+                    for (double v : braw) gd.push_back(100.0 * (v - g_f0) / g_f0);
+                    esr.trace_baseline_f0 = g_f0;
+                    esr.trace_baseline_dff_mean = nan_mean(gd);
+                    esr.trace_baseline_dff_sd = nan_std(gd, 1);
+                }
+            }
+            if (!(std::isfinite(esr.trace_baseline_f0) && std::isfinite(esr.trace_baseline_dff_sd) &&
+                  esr.trace_baseline_dff_sd > 1e-12)) {
+                esr.skipped_reasons.push_back(
+                    "Trace baseline window has too few samples or zero SD; per-trial baseline was used instead.");
+                esr.trace_baseline_f0 = kNaN;
+                esr.trace_baseline_dff_mean = kNaN;
+                esr.trace_baseline_dff_sd = kNaN;
+            }
+        }
+        const bool use_global_baseline = std::isfinite(esr.trace_baseline_f0);
+
         int tnum = 0;
         for (size_t mi = 0; mi < cfg.selected_markers.size(); ++mi) {
             const auto& m = cfg.selected_markers[mi];
@@ -2244,6 +2281,7 @@ RwdEventAnalysisResult calculate_rwd_events(const RwdProcessedData& proc, const 
             auto ic = linear_interp(qt, ft, fy, false, -1.0);
             std::vector<double> bc; for (size_t bi : base_idx) bc.push_back(ic[bi]);
             double f0 = nan_mean(bc);
+            if (use_global_baseline) f0 = esr.trace_baseline_f0;
             if (!(std::isfinite(f0) && std::abs(f0) > 1e-12)) continue;
             std::vector<double> dff(gn), bdff;
             for (size_t k = 0; k < gn; ++k) dff[k] = 100.0 * (ic[k] - f0) / f0;
@@ -2260,12 +2298,15 @@ RwdEventAnalysisResult calculate_rwd_events(const RwdProcessedData& proc, const 
             }
         }
         if (den > 0.0) esr.pooled_baseline_sd = std::sqrt(num / den);
+        if (use_global_baseline) esr.pooled_baseline_sd = esr.trace_baseline_dff_sd;
 
         for (auto& td : esr.trials) {
             double sd = cfg.pool_baseline_sd ? esr.pooled_baseline_sd : td.baseline_dff_sd_own;
+            if (use_global_baseline) sd = esr.trace_baseline_dff_sd;
             td.baseline_dff_sd = sd; td.zscore.assign(gn, kNaN);
             if (std::isfinite(sd) && sd > 1e-12) {
                 double bm = 0.0; for (size_t bi : base_idx) bm += td.dff_percent[bi]; bm /= static_cast<double>(base_idx.size());
+                if (use_global_baseline) bm = esr.trace_baseline_dff_mean;
                 for (size_t k = 0; k < gn; ++k) td.zscore[k] = (td.dff_percent[k] - bm) / sd;
             }
         }
@@ -2280,6 +2321,7 @@ RwdEventAnalysisResult calculate_rwd_events(const RwdProcessedData& proc, const 
             }
             std::vector<double> ab; for (size_t bi : base_idx) ab.push_back(full_dff_mean[bi]);
             double abm = nan_mean(ab), absd = nan_std(ab, 1);
+            if (use_global_baseline) { abm = esr.trace_baseline_dff_mean; absd = esr.trace_baseline_dff_sd; }
             if (std::isfinite(absd) && absd > 1e-12)
                 for (size_t k = 0; k < gn; ++k) if (std::isfinite(full_dff_mean[k])) full_z_of_avg[k] = (full_dff_mean[k] - abm) / absd;
         }
@@ -2588,6 +2630,9 @@ std::filesystem::path export_rwd_tables_and_json(
                 {"pre_seconds", events->config.pre_seconds},
                 {"post_seconds", events->config.post_seconds},
                 {"baseline_seconds", events->config.baseline_seconds},
+                {"use_trace_baseline", events->config.use_trace_baseline},
+                {"trace_baseline_start_min", events->config.trace_baseline_start_min},
+                {"trace_baseline_end_min", events->config.trace_baseline_end_min},
                 {"pool_baseline_sd", events->config.pool_baseline_sd},
                 {"average_z_mode", events->config.average_z_mode},
                 {"smooth_s", events->config.smooth_s},
@@ -2850,6 +2895,11 @@ LoadedSavedAnalysis load_saved_rwd_analysis(const std::filesystem::path& json_pa
         out.event_pre_s = ec.value("pre_seconds", 5.0);
         out.event_post_s = ec.value("post_seconds", 30.0);
         out.event_base_s = ec.value("baseline_seconds", 5.0);
+        out.event_trace_baseline = ec.value("use_trace_baseline", false);
+        if (out.event_trace_baseline && ec.contains("trace_baseline_start_min") && ec.contains("trace_baseline_end_min")) {
+            out.norm_config.baseline_start_min = ec.value("trace_baseline_start_min", out.norm_config.baseline_start_min);
+            out.norm_config.baseline_end_min = ec.value("trace_baseline_end_min", out.norm_config.baseline_end_min);
+        }
         out.event_pooled_sd = ec.value("pool_baseline_sd", false);
         out.event_z_mode = ec.value("average_z_mode", std::string("mean_of_trials"));
         out.event_smooth_s = ec.value("smooth_s", 0.0);

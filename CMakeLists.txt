@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(AAFiberPhotometryAnalysis LANGUAGES CXX)
+project(AAFiberPhotometryAnalysis VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,7 @@ add_library(aafpa_core STATIC
     src/core/injection_finder.cpp
     src/core/fiber_pretreatment.cpp
     src/core/fiber_batch.cpp
+    src/core/spont_events.cpp
 )
 
 target_include_directories(aafpa_core PUBLIC
@@ -63,6 +64,7 @@ add_executable(AAFiberPhotometryAnalysis
     src/ui/page_marker_check.cpp
     src/ui/page_data_qc.cpp
     src/ui/page_single_trace.cpp
+    src/ui/page_spont_events.cpp
     src/ui/page_fiber_batch.cpp
 )
 

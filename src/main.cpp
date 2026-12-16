@@ -36,12 +36,12 @@ int run_cli(int argc, char* argv[]) {
     attach_parent_console_if_cli();
     std::string cmd = argv[1];
     if (cmd == "--version" || cmd == "-v") {
-        std::cout << "AAFiberPhotometryAnalysis v1.0.0 (C++20 / Qt6)\n";
+        std::cout << "AAFiberPhotometryAnalysis v1.1.0 (C++20 / Qt6)\n";
         return 0;
     }
     if (cmd == "--help" || cmd == "-h") {
         std::cout
-            << "AAFiberPhotometryAnalysis v1.0.0\n"
+            << "AAFiberPhotometryAnalysis v1.1.0\n"
             << "Usage:\n"
             << "  AAFiberPhotometryAnalysis.exe                       Launch GUI workstation\n"
             << "  AAFiberPhotometryAnalysis.exe --version             Print version\n"
@@ -123,7 +123,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setOrganizationName("YulongLiLab");
     app.setApplicationName("AAFiberPhotometryAnalysisv1.0");
-    app.setApplicationVersion("1.0.0");
+    app.setApplicationVersion("1.1.0");
 
     aaplot::MainWindow win;
     if (argc >= 3 && std::string(argv[1]) == "--smoke-render") {
