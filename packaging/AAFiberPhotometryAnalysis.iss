@@ -1,8 +1,8 @@
-; AAFiberPhotometryAnalysis v1.0.0 — Inno Setup 6 Installer Script
+; AAFiberPhotometryAnalysis v1.1.0 — Inno Setup 6 Installer Script
 ; Copyright (C) 2026 Yulong Li Lab, Peking University (GNU GPL v3.0)
 
 #define MyAppName "AAFiberPhotometryAnalysis"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Yulong Li Lab, Peking University"
 #define MyAppURL "https://github.com/RYCai1997/AAFiberPhotometryAnalysis"
 #define MyAppExeName "AAFiberPhotometryAnalysis.exe"

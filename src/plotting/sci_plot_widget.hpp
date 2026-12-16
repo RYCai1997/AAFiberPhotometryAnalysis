@@ -186,6 +186,10 @@ public:
 
     // Interactive region selection (FitDialog)
     void setRegionEditEnabled(bool enabled);
+    // When enabled, dragging on empty space of panel 0 creates a NEW region
+    // (instead of starting a box zoom). Used by the spontaneous-event page where
+    // the user drags out the analysis window directly on the trace.
+    void setRegionCreateEnabled(bool enabled) { region_create_enabled_ = enabled; }
     void setEditableRegions(const std::vector<std::pair<double, double>>& regions, int selected_idx = -1);
     const std::vector<std::pair<double, double>>& editableRegions() const { return edit_regions_; }
     int selectedRegionIndex() const { return selected_region_; }
@@ -252,7 +256,7 @@ private:
     std::vector<std::pair<double, double>> init_x_;
     std::vector<std::pair<double, double>> init_y_;
 
-    enum class DragMode { None, BoxZoom, MarkerBoxSelect, PanX, PanY, RegionMove, RegionLeft, RegionRight };
+    enum class DragMode { None, BoxZoom, MarkerBoxSelect, PanX, PanY, RegionMove, RegionLeft, RegionRight, RegionCreate };
     DragMode drag_mode_ = DragMode::None;
     int drag_panel_ = -1;
     QPointF drag_start_pos_;
@@ -265,6 +269,7 @@ private:
     QPointF hover_pos_;
 
     bool region_edit_enabled_ = false;
+    bool region_create_enabled_ = false;
     std::vector<std::pair<double, double>> edit_regions_;
     int selected_region_ = -1;
     double drag_reg_orig_a_ = 0.0, drag_reg_orig_b_ = 0.0;

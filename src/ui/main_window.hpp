@@ -6,6 +6,7 @@
 #include "ui/page_fiber_batch.hpp"
 #include "ui/page_marker_check.hpp"
 #include "ui/page_single_trace.hpp"
+#include "ui/page_spont_events.hpp"
 #include "ui/theme.hpp"
 
 #include <QLabel>
@@ -60,6 +61,7 @@ private:
     PageMarkerCheck* page_marker_check_ = nullptr;
     PageDataQc* page_data_qc_ = nullptr;
     PageSingleTrace* page_single_trace_ = nullptr;
+    PageSpontEvents* page_spont_events_ = nullptr;
     PageFiberBatch* page_fiber_batch_ = nullptr;
 };
 

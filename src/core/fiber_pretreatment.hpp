@@ -259,6 +259,13 @@ struct RwdEventConfig {
     double post_seconds = 30.0;
     double baseline_seconds = 5.0;
     bool pool_baseline_sd = false;
+    // Baseline source: false = per-trial pre-stimulus window (baseline_seconds above),
+    // true = the full-trace baseline window chosen in the Trace tab. In that mode the
+    // F0 used for dF/F0 and the mean/SD used for Z come from the whole-trace window,
+    // so every trial is referenced to the same baseline instead of its own pre-window.
+    bool use_trace_baseline = false;
+    double trace_baseline_start_min = 0.0;  // relative (valid-range) minutes
+    double trace_baseline_end_min = 0.0;
     std::string average_z_mode = "mean_of_trials";
     // Post-calculation smoothing & downsampling (applied AFTER dF/F0 & Z-score calculation)
     double smooth_s = 0.0;
@@ -288,6 +295,10 @@ struct EventSignalResult {
     std::string signal_label;
     std::string export_prefix;
     double pooled_baseline_sd = kNaN;
+    // Whole-trace baseline statistics (only filled when config.use_trace_baseline)
+    double trace_baseline_f0 = kNaN;
+    double trace_baseline_dff_mean = kNaN;
+    double trace_baseline_dff_sd = kNaN;
     std::vector<EventTrialData> trials;
     std::vector<double> corrected_mean;
     std::vector<double> corrected_sem;
@@ -335,6 +346,7 @@ struct SessionState {
     double event_pre_s = 5.0;
     double event_post_s = 30.0;
     double event_base_s = 5.0;
+    bool event_trace_baseline = false;   // use the Trace-tab baseline window instead of pre-stimulus seconds
     bool event_pooled_sd = false;
     std::string event_z_mode = "mean_of_trials";
     double event_smooth_s = 0.0;
@@ -550,6 +562,7 @@ struct LoadedSavedAnalysis {
     double event_pre_s = 5.0;
     double event_post_s = 30.0;
     double event_base_s = 5.0;
+    bool event_trace_baseline = false;   // use the Trace-tab baseline window instead of pre-stimulus seconds
     bool event_pooled_sd = false;
     std::string event_z_mode = "mean_of_trials";
     double event_smooth_s = 0.0;

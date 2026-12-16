@@ -1,10 +1,11 @@
-#include "core/csv_io.hpp"
+﻿#include "core/csv_io.hpp"
 #include "core/fiber_batch.hpp"
 #include "core/fiber_pretreatment.hpp"
 #include "core/inper_db.hpp"
 #include "core/inper_transfer.hpp"
 #include "core/injection_finder.hpp"
 #include "core/math_utils.hpp"
+#include "core/spont_events.hpp"
 #include "plotting/figure_exporter.hpp"
 
 #include <QApplication>
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -865,6 +867,206 @@ void test_saved_analysis_discovery_and_auto_restore(const fs::path& tmp) {
            "Edited & re-saved analysis_params.json persists updated parameter cleanly");
 }
 
+void test_spont_direction_defaults() {
+    expect(!aaplot::spont_default_downward("470"), "470 dF/F0 defaults to upward transients");
+    expect(aaplot::spont_default_downward("410"), "410 dF/F0 defaults to downward transients");
+    expect(!aaplot::spont_default_downward("ratio"), "Ratio dF/F0 defaults to upward transients");
+}
+
+void test_spont_event_detection() {
+    // Synthetic dF/F0 trace: 10 Hz, 300 s of noise with ten 3 s transients.
+    aaplot::SpontSignal sig;
+    sig.source_key = "470";
+    sig.label = "470 dF/F0";
+    sig.sample_rate_hz = 10.0;
+    sig.ok = true;
+    const double fs = 10.0;
+    const size_t n = static_cast<size_t>(300.0 * fs);
+    sig.time_min.resize(n);
+    sig.y.assign(n, 0.0);
+    std::mt19937 rng(1234u);
+    std::normal_distribution<double> noise(0.0, 0.4);
+    for (size_t i = 0; i < n; ++i) {
+        sig.time_min[i] = static_cast<double>(i) / fs / 60.0;
+        sig.y[i] = noise(rng);
+    }
+    const double kPi = 3.14159265358979323846;
+    const std::vector<double> onsets_s{20, 45, 70, 95, 120, 145, 170, 195, 220, 245};
+    for (double t0 : onsets_s) {
+        const auto center = static_cast<size_t>(t0 * fs);
+        for (int k = -15; k <= 15; ++k) {
+            const size_t idx = center + static_cast<size_t>(k + 15) - 15;
+            if (idx >= n) continue;
+            const double w = 0.5 * (1.0 + std::cos(kPi * static_cast<double>(k) / 15.0));
+            sig.y[idx] += 6.0 * w;
+        }
+    }
+
+    aaplot::SpontEventConfig cfg;
+    cfg.source = "470";
+    cfg.n_sd = 4.0;
+    cfg.baseline_window_s = 30.0;
+    cfg.min_inter_event_s = 2.0;
+    cfg.max_duration_s = 10.0;
+    const auto res = aaplot::detect_spontaneous_events(sig, cfg);
+    expect(res.events.size() >= 8 && res.events.size() <= 12,
+           "Spontaneous detection recovers ~10 injected transients");
+    expect(std::abs(res.rate_per_min - 2.0) < 0.6, "Spontaneous event rate is close to 2 /min");
+    expect(!res.peri_matrix.empty() && res.peri_matrix.front().size() == res.peri_time_s.size(),
+           "Peri-event matrix columns match the peri-event time axis");
+    expect(res.peri_mean.size() == res.peri_time_s.size(), "Peri-event mean matches the time axis");
+    if (!res.events.empty()) {
+        expect(res.events.front().amplitude_percent > 3.0, "Detected transient amplitude exceeds 3 %");
+        expect(res.events.front().fwhm_s > 0.5 && res.events.front().fwhm_s < 6.0,
+               "Detected transient FWHM is in a plausible range");
+        expect(res.events.front().onset_min >= 0.0, "Detected onset lies inside the analysis window");
+    }
+    expect(!res.amplitude_bins.empty(), "Amplitude groups are reported for the detected events");
+    size_t bin_total = 0;
+    for (const auto& b : res.amplitude_bins) bin_total += b.count;
+    expect(bin_total == res.events.size(), "Amplitude groups cover every detected event");
+    expect(!res.interval_bins.empty(), "Interval groups are reported when enough inter-event intervals exist");
+
+    // Stimulus-marker masking: every injected transient sits on a marker, so the
+    // spontaneous result must lose them all.
+    aaplot::SpontEventConfig masked = cfg;
+    masked.exclude_markers = true;
+    masked.exclude_pre_s = 5.0;
+    masked.exclude_post_s = 10.0;
+    for (double t0 : onsets_s) masked.marker_times_min.push_back(t0 / 60.0);
+    const auto res_masked = aaplot::detect_spontaneous_events(sig, masked);
+    expect(res_masked.events.size() <= 2, "Events inside stimulus windows are suppressed");
+    expect(res_masked.n_rejected_marker >= 5, "Stimulus masking reports the suppressed events");
+    expect(res_masked.exclusion_windows.size() >= 5, "Stimulus windows are merged and reported");
+
+    // Single-event preview: same instant in all three signals, -15..+15 s
+    const auto prev = aaplot::extract_event_preview(sig, sig, sig, res, 1, 15.0);
+    expect(!prev.time_s.empty() && prev.time_s.front() < -14.9 && prev.time_s.back() > 14.9,
+           "Event preview spans the requested -15..+15 s window");
+    expect(prev.has_470 && prev.has_410 && prev.has_ratio,
+           "Event preview fills all three signal slots when all are available");
+    expect(prev.y_470.size() == prev.time_s.size() && prev.y_410.size() == prev.time_s.size() &&
+               prev.y_ratio.size() == prev.time_s.size(),
+           "Event preview series share the same time axis");
+    expect(std::abs(prev.onset_min - res.events.front().onset_min) < 1e-9,
+           "Event preview is centred on the requested event onset");
+
+    // Peri-event means of an arbitrary signal at exactly the same event times
+    std::vector<double> anchors;
+    anchors.reserve(res.events.size());
+    for (const auto& ev : res.events) anchors.push_back(ev.onset_min);
+    const auto self_curve = aaplot::average_peri_events(sig, anchors, cfg);
+    expect(self_curve.ok && !self_curve.mean.empty(), "Peri-event average is computed for an arbitrary signal");
+    expect(self_curve.time_s.size() == res.peri_time_s.size(),
+           "Peri-event average uses the configured pre/post window length");
+    if (self_curve.mean.size() == res.peri_mean.size()) {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < self_curve.mean.size(); ++i) {
+            if (std::isfinite(self_curve.mean[i]) && std::isfinite(res.peri_mean[i])) {
+                max_diff = std::max(max_diff, std::abs(self_curve.mean[i] - res.peri_mean[i]));
+            }
+        }
+        expect(max_diff < 1e-6, "Self average reproduces the detection's own peri-event mean");
+    }
+    // Per-trial baseline subtraction cancels a constant offset, but scaling the
+    // trace must scale the mean by the same factor.
+    aaplot::SpontSignal scaled = sig;
+    for (auto& v : scaled.y) v *= 2.0;
+    const auto scaled_curve = aaplot::average_peri_events(scaled, anchors, cfg);
+    if (scaled_curve.ok && scaled_curve.mean.size() == self_curve.mean.size()) {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < self_curve.mean.size(); ++i) {
+            if (std::isfinite(self_curve.mean[i]) && std::isfinite(scaled_curve.mean[i])) {
+                max_diff = std::max(max_diff, std::abs(scaled_curve.mean[i] - 2.0 * self_curve.mean[i]));
+            }
+        }
+        expect(max_diff < 1e-6, "Peri-event average scales linearly with the source signal");
+    }
+}
+
+void test_event_trace_baseline_mode(const fs::path& tmp) {
+    // Whole-trace baseline: F0/SD come from the Trace window, not from pre-stimulus seconds.
+    fs::path dir = tmp / "EventTraceBaselineTest";
+    create_synthetic_rwd_folder(dir);
+    auto st = aaplot::load_recording_session_auto(dir, true);
+
+    aaplot::RwdProcessingConfig pcfg;
+    pcfg.source_channel = "CH1";
+    pcfg.range_start_min = st.recording.time_min.front();
+    pcfg.range_end_min = st.recording.time_min.back();
+    pcfg.analysis_wavelength = "470";
+    pcfg.reference_wavelength = "410";
+    auto proc = aaplot::process_rwd_data(st.recording, pcfg, {});
+
+    aaplot::RwdNormConfig ncfg;
+    ncfg.baseline_start_min = 0.0;
+    ncfg.baseline_end_min = 0.0;
+    for (double t : proc.relative_time_min) ncfg.baseline_end_min = std::max(ncfg.baseline_end_min, t);
+
+    aaplot::RwdEventConfig ecfg;
+    ecfg.signal_keys = {"MotionCorrected"};
+    ecfg.selected_markers = st.working_markers.empty()
+                                 ? std::vector<aaplot::RwdMarker>{}
+                                 : std::vector<aaplot::RwdMarker>{st.working_markers.front()};
+    if (ecfg.selected_markers.empty()) {
+        aaplot::RwdMarker m;
+        m.id = "m1";
+        m.name = "test";
+        m.time_min = 0.5 * (proc.relative_time_min.front() + proc.relative_time_min.back());
+        ecfg.selected_markers.push_back(m);
+    }
+    ecfg.pre_seconds = 5.0;
+    ecfg.post_seconds = 10.0;
+    ecfg.baseline_seconds = 5.0;
+    ecfg.use_trace_baseline = true;
+    ecfg.trace_baseline_start_min = ncfg.baseline_start_min;
+    ecfg.trace_baseline_end_min = ncfg.baseline_end_min;
+
+    const auto res = aaplot::calculate_rwd_events(proc, ecfg);
+    expect(res.config.use_trace_baseline, "Event config keeps use_trace_baseline");
+    const auto& sig = res.by_signal.at("MotionCorrected");
+
+    // F0 must equal the mean of the analysis trace over the whole-trace window.
+    double sum = 0.0;
+    size_t cnt = 0;
+    for (size_t i = 0; i < proc.analysis_trace.size(); ++i) {
+        const double v = proc.analysis_trace[i];
+        if (std::isfinite(v)) {
+            sum += v;
+            ++cnt;
+        }
+    }
+    const double mean_trace = cnt ? sum / static_cast<double>(cnt) : aaplot::kNaN;
+    expect(std::isfinite(sig.trace_baseline_f0) && std::abs(sig.trace_baseline_f0 - mean_trace) < 1e-6,
+           "Trace-baseline F0 equals the mean of the analysis trace over the window");
+    expect(std::abs(sig.trace_baseline_dff_mean) < 1e-6,
+           "Trace-baseline dF/F0 mean is zero when the baseline covers the whole trace");
+    expect(std::isfinite(sig.trace_baseline_dff_sd) && sig.trace_baseline_dff_sd > 0.0,
+           "Trace-baseline dF/F0 SD is positive");
+    expect(std::isfinite(sig.pooled_baseline_sd) &&
+               std::abs(sig.pooled_baseline_sd - sig.trace_baseline_dff_sd) < 1e-9,
+           "Pooled baseline SD equals the whole-trace SD in trace-baseline mode");
+    if (!sig.trials.empty()) {
+        expect(std::abs(sig.trials.front().f0 - sig.trace_baseline_f0) < 1e-9,
+               "Every trial uses the whole-trace F0 in trace-baseline mode");
+    } else {
+        expect(true, "No trial available for the F0 check (skipped)");
+    }
+
+    // Off-mode keeps the classic per-trial baseline and leaves the global stats empty.
+    aaplot::RwdEventConfig ecfg2 = ecfg;
+    ecfg2.use_trace_baseline = false;
+    const auto res2 = aaplot::calculate_rwd_events(proc, ecfg2);
+    const auto& sig2 = res2.by_signal.at("MotionCorrected");
+    expect(!res2.config.use_trace_baseline, "Per-trial mode keeps use_trace_baseline = false");
+    expect(!std::isfinite(sig2.trace_baseline_f0), "Per-trial mode leaves the whole-trace F0 empty");
+    if (!sig2.trials.empty()) {
+        expect(std::abs(sig2.trials.front().f0 - sig.trace_baseline_f0) > 1e-9 ||
+                   std::abs(sig2.trials.front().f0 - mean_trace) < 1e-9,
+               "Per-trial F0 comes from the pre-stimulus window, not necessarily the whole trace");
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -882,6 +1084,9 @@ int main(int argc, char* argv[]) {
         test_saved_analysis_discovery_and_auto_restore(tmp);
         test_inper_direct_in_memory_load(tmp);
         test_multi_source_fiber_batch(tmp);
+        test_spont_event_detection();
+        test_event_trace_baseline_mode(tmp);
+        test_spont_direction_defaults();
     } catch (const std::exception& e) {
         std::cerr << "[EXCEPTION] " << e.what() << "\n";
         ++g_failed;

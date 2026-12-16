@@ -37,7 +37,7 @@ void export_panels_to_svg(
     gen.setFileName(QString::fromStdString(path.string()));
     gen.setSize(QSize(width_px, height_px));
     gen.setViewBox(QRect(0, 0, width_px, height_px));
-    gen.setTitle("AAFiberPhotometryAnalysis v1.0 Vector Figure");
+    gen.setTitle("AAFiberPhotometryAnalysis v1.1 Vector Figure");
     gen.setResolution(96);
     QPainter painter(&gen);
     render_plot_panels(painter, QRectF(0, 0, width_px, height_px), panels, style);

@@ -15,7 +15,7 @@
 namespace aaplot {
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
-    setWindowTitle("AAFiberPhotometryAnalysis v1.0 — Fiber Photometry Workstation");
+    setWindowTitle("AAFiberPhotometryAnalysis v1.1 — Fiber Photometry Workstation");
     resize(1500, 920);
     setMinimumSize(1160, 720);
 
@@ -36,7 +36,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     brand->setObjectName("BrandTitle");
     sv->addWidget(brand);
 
-    auto* ver = new QLabel("v1.0 • Yulong Li Lab", sidebar);
+    auto* ver = new QLabel("v1.1 • Yulong Li Lab", sidebar);
     ver->setObjectName("BrandSubtitle");
     sv->addWidget(ver);
     sv->addSpacing(10);
@@ -62,6 +62,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     add_nav("2. Marker Check", 1);
     add_nav("3. Data QC", 2);
     add_nav("4. Single Trace Analysis", 3);
+    add_nav("5. Spontaneous Events", 4);
 
     sv->addSpacing(10);
     auto* div = new QFrame(sidebar);
@@ -71,7 +72,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     sv->addSpacing(4);
 
     add_section("BATCH ANALYSIS");
-    add_nav("5. Fiber Trace Batch", 4);
+    add_nav("6. Fiber Trace Batch", 5);
 
     sv->addStretch(1);
 
@@ -101,12 +102,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     page_marker_check_ = new PageMarkerCheck(stack_);
     page_data_qc_ = new PageDataQc(stack_);
     page_single_trace_ = new PageSingleTrace(stack_);
+    page_spont_events_ = new PageSpontEvents(stack_);
     page_fiber_batch_ = new PageFiberBatch(stack_);
 
     stack_->addWidget(page_data_input_);
     stack_->addWidget(page_marker_check_);
     stack_->addWidget(page_data_qc_);
     stack_->addWidget(page_single_trace_);
+    stack_->addWidget(page_spont_events_);
     stack_->addWidget(page_fiber_batch_);
     root->addWidget(stack_, 1);
 
@@ -151,12 +154,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     applyThemeToAll(saved_theme == "dark" ? ThemeMode::Dark : ThemeMode::Light);
 
     selectPage(0);
-    statusBar()->showMessage("Ready — Select a recording folder in Step 1 (Data Input) or open Step 5 (Fiber Trace Batch).");
+    statusBar()->showMessage("Ready — Select a recording folder in Step 1 (Data Input) or open Step 6 (Fiber Trace Batch).");
 }
 
 void MainWindow::selectPage(int idx) {
     if (idx < 0 || idx >= stack_->count()) return;
-    if (idx == 3 && (markers_dirty_ || qc_dirty_)) {
+    if ((idx == 3 || idx == 4) && (markers_dirty_ || qc_dirty_)) {
         markers_dirty_ = false;
         qc_dirty_ = false;
         schedulePersistSessionBinary();
@@ -178,7 +181,7 @@ void MainWindow::toggleTheme() {
 
 void MainWindow::showUserGuide() {
     QDialog dlg(this);
-    dlg.setWindowTitle("AAFiberPhotometryAnalysis v1.0 — User Guide");
+    dlg.setWindowTitle("AAFiberPhotometryAnalysis v1.1 — User Guide");
     dlg.resize(840, 680);
 
     auto* lay = new QVBoxLayout(&dlg);
@@ -206,7 +209,7 @@ void MainWindow::showUserGuide() {
             th, td { border: 1px solid %4; padding: 6px 8px; text-align: left; }
             th { background-color: %3; }
         </style>
-        <h1>AAFiberPhotometryAnalysis v1.0 — User Guide</h1>
+        <h1>AAFiberPhotometryAnalysis v1.1 — User Guide</h1>
         <p class="muted">Native C++20 / Qt6 Fiber Photometry Workstation • Yulong Li Lab</p>
 
         <h2>Overview &amp; Non-Destructive Storage</h2>
@@ -268,12 +271,23 @@ void MainWindow::showUserGuide() {
 
         <h3>Tab 4 — Export</h3>
         <ul>
-            <li><b>Default Batch Analysis Inputs:</b> <code>Event dF/F0 CSV</code> and <code>Event Z-score CSV</code> are checked by default so exported recordings can be loaded directly into Step 4 (<b>Fiber Trace Batch</b>). Unchecking either displays a reminder.</li>
+            <li><b>Default Batch Analysis Inputs:</b> <code>Event dF/F0 CSV</code> and <code>Event Z-score CSV</code> are checked by default so exported recordings can be loaded directly into Step 6 (<b>Fiber Trace Batch</b>). Unchecking either displays a reminder.</li>
             <li>Optional Event figures (<code>Event Overview SVG</code>, <code>Event Heatmap PNG</code>, etc.) and Full-Trace CSV/PNG/SVG outputs can be toggled as needed; your preferences are remembered automatically.</li>
             <li>All exported files are written inside <code>&lt;RecordingFolder&gt;/&lt;FolderName&gt;-Analysis/&lt;OutputSubfolder&gt;/</code>.</li>
         </ul>
 
-        <h2>Step 5: Fiber Trace Batch</h2>
+        <h2>Step 5: Spontaneous Events</h2>
+        <p>Finds stimulus-free transients in a recording that is already loaded in Steps 1–3. No markers are required.</p>
+        <ol>
+            <li><b>Recording &amp; Signal:</b> pick the channel and the signal to analyse (<code>470 dF/F0</code>, <code>410 dF/F0</code>, or the <code>Ratio</code>). The analysis/reference wavelength and combine mode are used only when the loaded session has no saved configuration.</li>
+            <li><b>Detection:</b> <b>Preprocess &amp; Detect</b> re-runs bleaching/motion correction over the analysis window and thresholds the signal at baseline ± <code>n × SD</code> with a sliding baseline window (<code>median + 1.4826·MAD</code> by default). <b>Min inter-event</b> (refractory), <b>Max event width</b>, <b>Min amplitude</b> and <b>Direction</b> (upward/downward) reject unwanted events; excursions clipped by the analysis-window edges are dropped automatically.</li>
+            <li><b>Analysis window:</b> type <b>Start</b>/<b>End</b> in minutes, or tick <b>Select range by dragging on the trace</b> and drag out the interval directly on the trace (drag the two handles to fine-tune); <b>Full recording</b> restores the whole run. Detection re-runs automatically after the window changes.</li>
+            <li><b>Results:</b> event count and rate, amplitude (mean/median/SD), width above threshold, FWHM, inter-event interval (mean/median/CV), active fraction, and per-event AUC and z-score. The <b>Amplitude / interval split</b> table reports the events grouped into quartile bins of amplitude and of inter-event interval.</li>
+            <li><b>Peri-event:</b> <b>Pre</b>/<b>Post</b> and <b>Trial baseline</b> build one row per event, aligned to onset or peak; the page plots the trial matrix plus the mean ± SEM and the median.</li>
+            <li><b>Export results...</b> writes <code>*_spontaneous_events.csv</code>, <code>*_spontaneous_peri_event.csv</code>, <code>*_spontaneous_bins.csv</code>, <code>*_spontaneous_summary.txt</code> and PNG/SVG figures into the chosen folder (defaults to the <code>-Analysis</code> folder).</li>
+        </ol>
+
+        <h2>Step 6: Fiber Trace Batch</h2>
         <ol>
             <li>Browse your project directory on the <b>right</b> pane (drag column headers to widen <code>Name</code> as needed) and transfer recording folders, <code>-Analysis</code> folders, or <code>event_trials_*.csv</code> files to the <b>left</b> queue using <b>&lt;- Add</b> or <b>&lt;- Scan Folder</b>.</li>
             <li>Batch Analysis exclusively loads Event Trial CSVs (<code>event_trials_*_zscore.csv</code> / <code>event_trials_*_dFF0.csv</code>) and ignores full-trace files.</li>
@@ -314,6 +328,7 @@ void MainWindow::applyThemeToAll(ThemeMode mode) {
     page_marker_check_->setDarkMode(dark);
     page_data_qc_->setDarkMode(dark);
     page_single_trace_->setDarkMode(dark);
+    page_spont_events_->setDarkMode(dark);
     page_fiber_batch_->setDarkMode(dark);
 }
 
@@ -359,6 +374,7 @@ void MainWindow::onSessionLoaded(const SessionState& st) {
     page_marker_check_->clearSession();
     page_data_qc_->clearSession();
     page_single_trace_->clearSession();
+    page_spont_events_->clearSession();
     current_session_.reset();
 
     current_session_ = st;
@@ -366,6 +382,7 @@ void MainWindow::onSessionLoaded(const SessionState& st) {
     page_data_qc_->setSession(*current_session_);
     page_single_trace_->setRawWorkingMarkers(current_session_->working_markers);
     page_single_trace_->setSession(buildQcAppliedSession(*current_session_));
+    page_spont_events_->setSession(buildQcAppliedSession(*current_session_));
 
     updateSessionStatusLabel();
     statusBar()->showMessage(
@@ -414,6 +431,8 @@ void MainWindow::onQcUpdated(const RwdDataQcConfig& qc_cfg, bool persist_now) {
     qc_st.saved_fits.clear();
     page_single_trace_->setRawWorkingMarkers(current_session_->working_markers);
     page_single_trace_->setSession(qc_st);
+    page_spont_events_->clearSession();
+    page_spont_events_->setSession(qc_st);
     updateSessionStatusLabel();
 
     if (persist_now) {
@@ -438,6 +457,7 @@ void MainWindow::onSavedAnalysisLoaded(const LoadedSavedAnalysis& saved) {
     page_data_qc_->setSession(*current_session_);
     page_single_trace_->setRawWorkingMarkers(current_session_->working_markers);
     page_single_trace_->setSession(buildQcAppliedSession(*current_session_));
+    page_spont_events_->setSession(buildQcAppliedSession(*current_session_));
     page_data_input_->displaySessionSummary(*current_session_);
     updateSessionStatusLabel();
     schedulePersistSessionBinary();

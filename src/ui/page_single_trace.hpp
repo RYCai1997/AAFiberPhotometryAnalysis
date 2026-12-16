@@ -91,6 +91,7 @@ private:
     RwdNormConfig readNormConfigFromUi() const;
     void applyProcessingConfigToUi(const RwdProcessingConfig& cfg);
     void applyNormConfigToUi(const RwdNormConfig& cfg);
+    void updateEventBaselineMode();
 
     void loadExportPrefs();
     void saveExportPrefs() const;
@@ -199,6 +200,8 @@ private:
     QComboBox* ev_win_unit_combo_ = nullptr;
     QDoubleSpinBox* ev_base_spin_ = nullptr;
     QComboBox* ev_base_unit_combo_ = nullptr;
+    QCheckBox* ev_trace_baseline_chk_ = nullptr;
+    QLabel* ev_trace_baseline_lbl_ = nullptr;
     QComboBox* ev_zmode_combo_ = nullptr;
     QCheckBox* ev_pooled_chk_ = nullptr;
     QDoubleSpinBox* ev_smooth_s_spin_ = nullptr;
